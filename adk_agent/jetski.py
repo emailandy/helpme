@@ -791,11 +791,153 @@ def send_message(
         }
 
 
+def resolve_project_id(repo_root: Optional[str] = None) -> str:
+    """
+    Resolve the Jetski project ID from the environment or projects store.
+    Defaults to 'outside-of-project' if no matching project UUID is found.
+    """
+    if env_proj := os.environ.get("ANTIGRAVITY_PROJECT_ID"):
+        return env_proj
+
+    projects_dir = Path.home() / ".gemini" / "config" / "projects"
+    if projects_dir.is_dir() and repo_root:
+        target_path = Path(repo_root).resolve()
+        for f in projects_dir.glob("*.json"):
+            if f.name == "outside-of-project.json":
+                continue
+            try:
+                with open(f, "r", encoding="utf-8") as pf:
+                    data = json.load(pf)
+                for ws in data.get("workspaces", []):
+                    ws_uri = ws.get("uri", "")
+                    if ws_uri.startswith("file://"):
+                        ws_path = Path(ws_uri[7:]).resolve()
+                        if target_path == ws_path or target_path in ws_path.parents or ws_path in target_path.parents:
+                            return data.get("id", "outside-of-project")
+            except Exception:
+                pass
+
+    return "outside-of-project"
+
+
+def new_conversation(
+    prompt: str,
+    title: Optional[str] = None,
+    model: Optional[str] = None,
+    profile: Optional[str] = None,
+    project_id: Optional[str] = None,
+    ls_address: Optional[str] = None,
+    csrf_token: Optional[str] = None,
+    repo_root: Optional[str] = None,
+    agentapi_bin: str = "agentapi",
+    timeout_seconds: float = 30.0
+) -> Dict[str, Any]:
+    """
+    Start a new isolated Jetski subagent conversation using the agentapi CLI.
+
+    Passes ANTIGRAVITY_LS_ADDRESS, ANTIGRAVITY_CSRF_TOKEN, and ANTIGRAVITY_PROJECT_ID
+    in an explicit subprocess environment dictionary.
+    """
+    if not shutil.which(agentapi_bin):
+        return {
+            "success": False,
+            "conversation_id": "",
+            "stdout": "",
+            "stderr": f"Error: '{agentapi_bin}' executable not found in PATH.",
+            "exit_code": 127
+        }
+
+    # Resolve credentials if not provided explicitly
+    if not ls_address or not csrf_token:
+        resolved = resolve_credentials(repo_root)
+        if not ls_address:
+            ls_address = resolved.get("address")
+        if not csrf_token:
+            csrf_token = resolved.get("token")
+
+    resolved_project_id = project_id or resolve_project_id(repo_root)
+
+    cmd = [agentapi_bin, "new-conversation"]
+    if model:
+        cmd.append(f"--model={model}")
+    if title:
+        cmd.append(f"--title={title}")
+    if profile:
+        cmd.append(f"--profile={profile}")
+    cmd.append(prompt)
+
+    # Build explicit environment dictionary
+    env = os.environ.copy()
+    if ls_address:
+        env["ANTIGRAVITY_LS_ADDRESS"] = ls_address
+    if csrf_token:
+        env["ANTIGRAVITY_CSRF_TOKEN"] = csrf_token
+    if resolved_project_id:
+        env["ANTIGRAVITY_PROJECT_ID"] = resolved_project_id
+
+    # Do not inherit unrelated caller session metadata for new isolated conversations
+    env.pop("ANTIGRAVITY_SOURCE_METADATA", None)
+    env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+
+    active_token = env.get("ANTIGRAVITY_CSRF_TOKEN")
+
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            env=env,
+            check=False
+        )
+
+        clean_stdout = "\n".join(
+            l for l in res.stdout.splitlines()
+            if not l.startswith("ERROR: logging") and not l.startswith("WARNING")
+        ).strip()
+
+        clean_stderr = "\n".join(
+            l for l in res.stderr.splitlines()
+            if not l.startswith("ERROR: logging") and not l.startswith("WARNING")
+        ).strip()
+
+        conv_id = ""
+        try:
+            parsed = json.loads(clean_stdout)
+            conv_id = parsed.get("response", {}).get("conversation_id", "")
+        except Exception:
+            pass
+
+        return {
+            "success": (res.returncode == 0),
+            "conversation_id": conv_id,
+            "stdout": redact_token(clean_stdout, active_token),
+            "stderr": redact_token(clean_stderr, active_token),
+            "exit_code": res.returncode
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "success": False,
+            "conversation_id": "",
+            "stdout": "",
+            "stderr": f"Command timed out after {timeout_seconds} seconds.",
+            "exit_code": -1
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "conversation_id": "",
+            "stdout": "",
+            "stderr": redact_token(f"Subprocess execution error: {str(e)}", active_token),
+            "exit_code": -1
+        }
+
+
 def wrap_relay(prompt: str, role: str = "Engineer") -> str:
     """
-    Wrap a subagent task prompt in the strict relay envelope.
+    Wrap a subagent task prompt in the legacy relay envelope.
 
-    The envelope instructs the receiving active conversation to spawn a subagent
+    The envelope instructs an existing conversation to spawn a subagent
     with the exact verbatim prompt without summarizing or altering it.
     """
     clean_role = role.strip() or "Engineer"
@@ -806,5 +948,6 @@ def wrap_relay(prompt: str, role: str = "Engineer") -> str:
         f"{clean_prompt}\n"
         f"=== END SUBAGENT PROMPT ==="
     )
+
 
 

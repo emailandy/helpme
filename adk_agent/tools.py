@@ -184,7 +184,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "jetski_spawn",
-        "description": "Delegate a task to a new Jetski subagent by wrapping the prompt in a strict relay envelope and sending it to a live conversation.",
+        "description": "Spawn a new isolated autonomous Jetski subagent conversation using the Jetski CLI (agentapi new-conversation).",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -194,18 +194,52 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "title": {
                     "type": "string",
-                    "description": "Optional short title for the subagent task notification."
+                    "description": "Optional short title for the subagent task conversation."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model tier to run the task with: 'flash_lite', 'flash', or 'pro'."
                 },
                 "role": {
                     "type": "string",
-                    "description": "Subagent role name (e.g. 'Engineer', 'Codebase Researcher', 'Database Debugger'). Defaults to 'Engineer'."
+                    "description": "Subagent role or profile name (e.g. 'Engineer', 'reviewer', 'coder'). Defaults to 'Engineer'."
                 },
-                "conversation_id": {
+                "project_id": {
                     "type": "string",
-                    "description": "Optional conversation UUID to relay through. Defaults to the newest live conversation found in state.vscdb."
+                    "description": "Optional Jetski project UUID. Defaults to resolved workspace project or 'outside-of-project'."
                 }
             },
             "required": ["prompt"]
+        }
+    },
+    {
+        "name": "jetski_relay_injection",
+        "description": "Gated fallback: Relay an instruction into an EXISTING active conversation via send-message instead of creating an isolated subagent. Requires explicit allow_relay: true.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "The prompt to relay into the existing conversation."
+                },
+                "allow_relay": {
+                    "type": "boolean",
+                    "description": "Must be set to true to confirm injecting into an existing conversation rather than isolated spawning."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional short title for the relayed task notification."
+                },
+                "role": {
+                    "type": "string",
+                    "description": "Subagent role name (e.g. 'Engineer'). Defaults to 'Engineer'."
+                },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional target conversation UUID. Defaults to newest live conversation found."
+                }
+            },
+            "required": ["prompt", "allow_relay"]
         }
     },
     {
@@ -648,20 +682,67 @@ class ToolExecutor:
         self,
         prompt: str,
         title: Optional[str] = None,
+        model: Optional[str] = None,
+        role: str = "Engineer",
+        project_id: Optional[str] = None,
+    ) -> str:
+        """
+        Spawn an isolated autonomous subagent conversation using `agentapi new-conversation`.
+        """
+        try:
+            notification_title = title or f"Autonomous Subagent Task ({role})"
+            res = jetski.new_conversation(
+                prompt=prompt,
+                title=notification_title,
+                model=model,
+                profile=role,
+                project_id=project_id,
+                repo_root=str(self.root_path)
+            )
+
+            if not res.get("success"):
+                err_msg = res.get("stderr") or res.get("stdout") or "Unknown error"
+                return (
+                    f"Failed to spawn isolated subagent conversation:\n"
+                    f"{err_msg}\n\n"
+                    f"Tip: Run `jetski_doctor` to verify your language server address and CSRF token."
+                )
+
+            conv_id = res.get("conversation_id", "")
+            return (
+                f"✅ **Isolated Subagent Spawned Successfully**\n\n"
+                f"- **New Conversation ID**: `{conv_id or 'Created'}`\n"
+                f"- **Role / Profile**: `{role}`\n"
+                f"- **Model**: `{model or 'default'}`\n"
+                f"- **Title**: {notification_title}\n\n"
+                f"💡 Next step: Monitor subagent execution in this repo using `jetski_watch`."
+            )
+        except Exception as e:
+            return f"Error executing jetski_spawn: {str(e)}"
+
+    def _tool_jetski_relay_injection(
+        self,
+        prompt: str,
+        allow_relay: bool = False,
+        title: Optional[str] = None,
         role: str = "Engineer",
         conversation_id: Optional[str] = None
     ) -> str:
         """
-        Wrap prompt in the strict relay envelope, send it to a live conversation,
-        and return the recipient ID / status.
+        Gated legacy relay: inject prompt into an existing active conversation.
         """
+        if not allow_relay:
+            return (
+                "⚠️ Relay injection blocked: `allow_relay` was not set to `true`.\n"
+                "To create a new isolated subagent, use `jetski_spawn` instead. "
+                "Relay injection is only intended for injecting instructions into an existing session."
+            )
         try:
             target_id = conversation_id or jetski.get_live_conversation()
             if not target_id:
                 return (
                     "Error: No active Jetski conversation found to relay through.\n"
-                    "Please provide an explicit conversation_id or run `jetski_conversations` "
-                    "after starting a conversation in the Jetski IDE."
+                    "Please provide an explicit conversation_id or use `jetski_spawn` for isolated subagents."
                 )
 
             wrapped_prompt = jetski.wrap_relay(prompt=prompt, role=role)
@@ -683,8 +764,8 @@ class ToolExecutor:
                 )
 
             return (
-                f"✅ **Subagent Spawn Request Relayed Successfully**\n\n"
-                f"- **Relay Conversation ID**: `{target_id}`\n"
+                f"✅ **Subagent Instruction Relayed to Existing Conversation**\n\n"
+                f"- **Target Conversation ID**: `{target_id}`\n"
                 f"- **Role**: `{role}`\n"
                 f"- **Title**: {notification_title}\n\n"
                 f"**Relayed Envelope:**\n"
@@ -692,7 +773,7 @@ class ToolExecutor:
                 f"💡 Next step: Monitor subagent execution in this repo using `jetski_watch`."
             )
         except Exception as e:
-            return f"Error executing jetski_spawn: {str(e)}"
+            return f"Error executing jetski_relay_injection: {str(e)}"
 
     def _tool_jetski_watch(
         self,
@@ -822,10 +903,9 @@ class ToolExecutor:
         profile: Optional[str] = None
     ) -> str:
         """
-        Direct new-conversation attempt. Note: from external shells this fails
-        due to the IDE security boundary ('projectsStore is nil'). Recommend jetski_spawn instead.
+        Spawn an autonomous agent task in Jetski using `agentapi new-conversation`.
         """
-        return self._tool_jetski_spawn(prompt=prompt, title=title, role=profile or "Engineer")
+        return self._tool_jetski_spawn(prompt=prompt, title=title, model=model, role=profile or "Engineer")
 
     def _tool_jetski_get_metadata(self, conversation_id: str) -> str:
         """Fetch metadata for a Jetski agent conversation."""
