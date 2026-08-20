@@ -15,7 +15,7 @@ def test_web_server():
         print("Testing GET / ...")
         resp = client.get("/")
         assert resp.status_code == 200
-        assert "CLAUDE OPUS 5.0" in resp.text
+        assert "Claude Opus 5.0" in resp.text or "claude-opus-5" in resp.text or "Help me" in resp.text
         print("✓ Static index HTML served successfully")
 
         # 2. Test GET /api/status

@@ -27,6 +27,13 @@ Equipped with both a **Rich Terminal REPL** and a **Modern Interactive Web UI**.
    - **`write_file`**: Generate or overwrite files.
    - **`run_command`**: Execute test suites, linters, or build scripts.
    - **`get_repo_map`**: Retrieve active codebase structure and metadata.
+   - **`jetski_doctor`**: Diagnose Jetski IDE ports, classify gRPC language servers, and inspect session credentials.
+   - **`jetski_conversations`**: Discover recent live conversation UUIDs for subagent delegation.
+   - **`jetski_spawn`**: Relay subagent tasks via strict prompt envelopes into active IDE sessions.
+   - **`jetski_watch`**: Poll git status and commits to monitor subagent progress until HEAD moves.
+   - **`jetski_send_message`**: Transmit messages to specific conversation IDs via `agentapi`.
+   - **`jetski_get_metadata`**: Inspect conversation metadata and task status.
+   - **`jetski_open_file_or_diff`**: Open files, line targets, or side-by-side git diffs in the Jetski editor.
 
 4. **Persistent Conversation Memory & Multi-Session History**:
    - Automatically saves conversation history, loaded codebase context, model preferences, and tool execution traces to disk (`~/.claude_coding_agent/sessions/`).
@@ -163,16 +170,33 @@ Inside the terminal assistant, use the following commands:
 
 ---
 
+## 🤖 Jetski Multi-Agent Delegation
+
+The assistant integrates natively with **Jetski / Antigravity** autonomous multi-agent environments using verified gRPC discovery and prompt relay orchestration:
+
+- **`jetski_doctor`**: Automatically probes listening ports (`lsof`) and classifies servers (`working`, `invalid_token`, `not_grpc`, `unreachable`) while redacting credentials.
+- **`jetski_conversations`**: Reads recent session history from `state.vscdb` to identify active conversations for task delegation.
+- **`jetski_spawn`**: Wraps prompts into strict verbatim relay envelopes forwarded to live IDE tabs.
+- **`jetski_watch`**: Automatically tracks git commit transitions and status changes until completion.
+
+📖 See **[docs/MULTI_AGENT.md](file:///Users/emailandy/Documents/Code/Claude%20Coding%20Agent/docs/MULTI_AGENT.md)** for the complete 8-phase runbook, port discovery tables, and environment security rules.
+
+---
+
 ## 📦 Project Structure
 
 ```
 .
+├── docs/
+│   └── MULTI_AGENT.md    # Jetski multi-agent delegation runbook & architecture
 ├── adk_agent/
 │   ├── __init__.py
 │   ├── config.py         # Configuration and Vertex AI URL resolution
 │   ├── auth.py           # Google ADC & gcloud token authentication manager
 │   ├── scanner.py        # .gitignore-aware repo scanner and memory indexer
-│   ├── tools.py          # Anthropic tool schemas and execution engine
+│   ├── tools.py          # Anthropic tool schemas and execution engine (inc. Jetski)
+│   ├── jetski.py         # Jetski port discovery, token redaction & relay engine
+│   ├── prompt_templates.py # Measurement task & subagent prompt templates
 │   ├── client.py         # Vertex AI Claude client with streaming SSE
 │   ├── prompts.py        # System prompts and repository context builder
 │   ├── agent.py          # Multi-turn reasoning loop & tool orchestration

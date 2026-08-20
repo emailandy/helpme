@@ -26,7 +26,7 @@ def build_system_instruction(snapshot: RepoSnapshot, model_name: str = "Claude O
         "3. **Autonomous Investigation & Multi-Agent Orchestration Loop**:\n"
         "   - If a problem requires tracing logic across multiple files, systematically use `search_code` and `read_file` to follow data flows and function definitions.\n"
         "   - Use `run_command` to execute tests, linters, or build scripts when validating a fix.\n"
-        "   - **Jetski Multi-Agent Delegation**: You can orchestrate subagents, assign tasks, and communicate with other agents via `jetski_new_task` (`agentapi new-conversation`), `jetski_send_message` (`agentapi send-message`), `jetski_get_metadata` (`agentapi get-conversation-metadata`), and open files/diffs directly in the IDE via `jetski_open_file_or_diff`.\n\n"
+        "   - **Jetski Multi-Agent Delegation**: You can diagnose IDE connectivity with `jetski_doctor`, list live conversations with `jetski_conversations`, delegate subagent tasks with `jetski_spawn`, monitor progress with `jetski_watch`, message agents with `jetski_send_message`, inspect metadata with `jetski_get_metadata`, and control IDE diffs via `jetski_open_file_or_diff`.\n\n"
         "4. **Response Formatting**:\n"
         "   - Structure responses logically: Diagnostic / Explanation -> Code Changes (with full file paths) -> Verification / Next Steps.\n"
         "   - Keep answers concise, actionable, and focused on solving the developer's exact problem."
