@@ -566,6 +566,16 @@ def test_resolve_project_id_schemas():
         }
         (tmp_path / "proj4.json").write_text(json.dumps(proj4))
 
+        # 5. Legacy 'workspaces'/'uri' schema (back-compat fallback branch)
+        proj5 = {
+            "id": "proj-legacy-workspaces-5555",
+            "name": "Legacy Workspaces Schema",
+            "workspaces": [
+                {"uri": "file:///tmp/repos/Epsilon%20Legacy"}
+            ]
+        }
+        (tmp_path / "proj5.json").write_text(json.dumps(proj5))
+
         # Clean env if set
         old_env_proj = os.environ.pop("ANTIGRAVITY_PROJECT_ID", None)
         try:
@@ -585,11 +595,15 @@ def test_resolve_project_id_schemas():
             res4 = jetski.resolve_project_id("/tmp/repos/Delta Sub Project", projects_dir=tmp_path)
             assert res4 == "proj-nested-space-4444", f"Expected proj4, got {res4}"
 
-            # Case 5: Unregistered path
-            res5 = jetski.resolve_project_id("/tmp/repos/unregistered_xyz", projects_dir=tmp_path)
-            assert res5 == "outside-of-project", f"Expected outside-of-project, got {res5}"
+            # Case 5: Legacy 'workspaces'/'uri' schema (percent-decoded)
+            res5 = jetski.resolve_project_id("/tmp/repos/Epsilon Legacy", projects_dir=tmp_path)
+            assert res5 == "proj-legacy-workspaces-5555", f"Expected proj5, got {res5}"
 
-            # Case 6: Env precedence check
+            # Case 6: Unregistered path
+            res6 = jetski.resolve_project_id("/tmp/repos/unregistered_xyz", projects_dir=tmp_path)
+            assert res6 == "outside-of-project", f"Expected outside-of-project, got {res6}"
+
+            # Case 7: Env precedence check
             os.environ["ANTIGRAVITY_PROJECT_ID"] = "override-env-id-9999"
             res_env = jetski.resolve_project_id("/tmp/repos/alpha_project", projects_dir=tmp_path)
             assert res_env == "override-env-id-9999", f"Expected override-env-id-9999, got {res_env}"
@@ -599,7 +613,7 @@ def test_resolve_project_id_schemas():
             else:
                 os.environ.pop("ANTIGRAVITY_PROJECT_ID", None)
 
-    print("✓ Project ID resolution across flat, nested gitFolder, percent-encoded, and unregistered schemas verified")
+    print("✓ Project ID resolution across flat, nested gitFolder, percent-encoded, legacy workspaces, and unregistered schemas verified")
 
 
 if __name__ == "__main__":
