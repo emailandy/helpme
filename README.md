@@ -1,0 +1,193 @@
+# Claude Opus 5.0 Coding Assistant Agent (ADK Architecture)
+
+An autonomous, in-memory codebase reasoning and pair-programming assistant powered by **Anthropic Claude Opus 5.0** hosted on **Google Cloud Vertex AI** (`aiplatform.googleapis.com`).
+
+Equipped with both a **Rich Terminal REPL** and a **Modern Interactive Web UI**.
+
+---
+
+## 🌟 Key Capabilities
+
+1. **Target Codebase Ingestion & Memory Loading**:
+   - Prompts for target repository path on startup.
+   - Recursively walks and indexes the codebase, respecting `.gitignore` and skipping binary/vendor artifacts.
+   - Generates an ASCII file tree, language statistics, and token metrics.
+   - Ingests high-priority architecture docs, manifests, and configurations directly into memory.
+
+2. **Proactive Architectural Assessment & Recommendations**:
+   - Immediately upon scanning, Claude Opus 5.0 performs an initial architectural evaluation.
+   - Highlights project overview, code health, missing tests, bottlenecks, and prioritized next steps.
+
+3. **Autonomous Tool-Calling Reasoning Loop (ADK Protocol)**:
+   - **`read_file`**: Read targeted files or line slices on demand.
+   - **`search_code`**: Grep / regex search across the entire repository.
+   - **`list_directory`**: Inspect subdirectory contents.
+   - **`find_files`**: Match files by glob or name pattern.
+   - **`edit_file`**: Apply targeted code edits and replacements.
+   - **`write_file`**: Generate or overwrite files.
+   - **`run_command`**: Execute test suites, linters, or build scripts.
+   - **`get_repo_map`**: Retrieve active codebase structure and metadata.
+
+4. **Persistent Conversation Memory & Multi-Session History**:
+   - Automatically saves conversation history, loaded codebase context, model preferences, and tool execution traces to disk (`~/.claude_coding_agent/sessions/`).
+   - Closing and reopening the browser (or restarting the server) seamlessly resumes your exact conversation state.
+   - Switch between multiple concurrent topics using the **Sessions Tab** or start a clean discussion with **`+ New Chat`**.
+
+5. **Dual Model Engine**:
+   - 🧠 **Claude Opus 5.0** (`claude-opus-5`): Deep architectural reasoning, multi-file refactoring, and thorough analysis.
+   - ⚡ **Claude Fable 5.0** (`claude-fable-5`): High-speed reasoning, rapid code synthesis, and interactive co-programming.
+   - Switch models on the fly in the Web UI header dropdown or via the `/model <opus|fable>` CLI command.
+
+6. **Dual Interfaces**:
+   - 🌐 **Interactive Web UI**: Modern dark-mode IDE dashboard with session manager, model switcher, live streaming, collapsible tool execution cards, slide-out code viewer drawer, and instant code search modal (`⌘K`).
+   - 💻 **Rich Terminal REPL**: Fast terminal workflow with syntax highlighting, streaming markdown, and slash commands.
+
+---
+
+## 🖥️ Interactive Web UI Features
+
+- **Model Switcher**: Switch dynamically between Claude Opus 5.0 and Claude Fable 5.0 from the top navigation bar.
+- **Codebase Explorer**: Live file tree with LOC counters and instant slide-out syntax-highlighted code drawer.
+- **Real-Time Streaming**: Live typewriter token streaming via Server-Sent Events (SSE).
+- **Collapsible Tool Inspection**: Visual cards showing tool name, arguments, and live output returned by tools (`read_file`, `search_code`, `edit_file`, etc.).
+- **Global Code Search (`⌘K`)**: Instant regex / substring search across the indexed repository.
+- **One-Click Code Review**: Trigger automated architectural assessments and recommendations at any time.
+
+---
+
+## 🏗️ Architecture Overview
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    Developer Interfaces (UI & CLI)                      │
+│   • Modern Web UI (FastAPI + SSE + Highlight.js + Code Drawer)          │
+│   • Rich Terminal REPL (PromptToolkit, Spinners, Slash Commands)        │
+└────────────────────────────────────┬────────────────────────────────────┘
+                                     │
+                                     ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                       CodingAssistantAgent Loop                         │
+│  - System Prompt Ingestion (File Tree + Architecture Docs)              │
+│  - Multi-Turn History & Autonomous Tool Calling Loop                    │
+└────────────────────┬──────────────────────────────┬─────────────────────┘
+                     │                              │
+                     ▼                              ▼
+┌────────────────────────────────────┐ ┌──────────────────────────────────┐
+│         ClaudeVertexClient         │ │           ToolExecutor           │
+│  (Vertex AI rawPredict /           │ │  - read_file                     │
+│   streamRawPredict SSE)            │ │  - search_code                   │
+│  - Google ADC / OAuth2 Auth        │ │  - edit_file / write_file        │
+│  - Project: nodepeel               │ │  - run_command                   │
+│  - Model: claude-opus-5            │ │  - list_directory                │
+└────────────────────────────────────┘ └──────────────────────────────────┘
+```
+
+---
+
+## 🚀 Quickstart Guide
+
+### 1. Prerequisites
+- Python 3.10+
+- Google Cloud SDK (`gcloud`) authenticated to GCP project `nodepeel` (or set `VERTEX_PROJECT_ID`).
+
+### 2. Setup Virtual Environment & Install Dependencies
+
+```bash
+# Create and activate virtual environment
+python3 -m venv .venv
+source .venv/bin/activate
+
+# Install required packages
+pip install -r requirements.txt
+```
+
+### 3. Authenticate with Google Cloud
+
+Ensure you have Application Default Credentials (ADC) configured:
+
+```bash
+gcloud auth application-default login
+```
+
+*(Alternatively, you can set `VERTEX_AUTH_TOKEN` in a `.env` file or export it directly).*
+
+### 4. Configuration (Optional)
+
+Copy `.env.example` to `.env` if you need custom endpoint settings:
+
+```bash
+cp .env.example .env
+```
+
+---
+
+## 💻 Running the Assistant
+
+### Option A: Launch the Web UI (Recommended)
+
+```bash
+# Direct launcher (starts server and opens browser to http://127.0.0.1:8000):
+python run_ui.py
+
+# Or via main script with --ui flag:
+python run.py --ui
+```
+
+### Option B: Launch the Terminal CLI
+
+```bash
+# Interactive mode (prompts for repo on startup):
+python run.py
+
+# Or target a repository directly:
+python run.py --repo /path/to/your/project
+```
+
+---
+
+## 🎮 Terminal REPL Commands
+
+Inside the terminal assistant, use the following commands:
+
+| Command | Action |
+| :--- | :--- |
+| `/repo <path>` | Load and scan a new repository into memory |
+| `/tree` | Print directory hierarchy of current repository |
+| `/files` | List all indexed files, LOC, and token footprint |
+| `/search <query>` | Search for keywords, function names, or regex in repo |
+| `/review` | Run automated codebase review and recommendation pass |
+| `/clear` | Clear message history (retaining repository memory) |
+| `/stats` | View token consumption and tool call statistics |
+| `/help` | Display command cheat sheet |
+| `/exit`, `/quit` | Exit the assistant |
+
+---
+
+## 📦 Project Structure
+
+```
+.
+├── adk_agent/
+│   ├── __init__.py
+│   ├── config.py         # Configuration and Vertex AI URL resolution
+│   ├── auth.py           # Google ADC & gcloud token authentication manager
+│   ├── scanner.py        # .gitignore-aware repo scanner and memory indexer
+│   ├── tools.py          # Anthropic tool schemas and execution engine
+│   ├── client.py         # Vertex AI Claude client with streaming SSE
+│   ├── prompts.py        # System prompts and repository context builder
+│   ├── agent.py          # Multi-turn reasoning loop & tool orchestration
+│   ├── server.py         # FastAPI backend server with SSE streaming & REST API
+│   ├── cli.py            # Rich terminal UI & developer REPL
+│   └── static/
+│       ├── index.html    # Modern IDE-style web dashboard
+│       ├── style.css     # Styling, custom scrollbars & typewriter effects
+│       └── app.js        # Reactive frontend state & SSE streaming client
+├── run_ui.py             # One-click Web UI launcher
+├── run.py                # Main entrypoint (CLI or Web UI)
+├── test_server.py        # Web UI backend integration test suite
+├── test_suite.py         # Agent core unit test suite
+├── requirements.txt      # Package dependencies
+├── pyproject.toml        # Standard Python package metadata
+├── .env.example          # Environment template
+└── README.md             # Documentation
+```
