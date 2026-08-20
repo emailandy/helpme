@@ -253,13 +253,51 @@ EOF
   else
     ok 'spawn path is functional'
     # Auto-cleanup the probe conversation if not asked to keep it
-    conv_id="$(python3 -c "import sys, json; print(json.loads(sys.stdin.read()).get('response', {}).get('conversation_id', ''))" <<<"$spawn" 2>/dev/null || true)"
+    conv_id="$(python3 -c "
+import sys, json, re
+data = sys.stdin.read()
+cid = ''
+try:
+    obj = json.loads(data)
+    resp = obj.get('response', {})
+    cid = resp.get('newConversation', {}).get('conversationId') or resp.get('conversationId') or resp.get('conversation_id') or ''
+except Exception:
+    pass
+if not cid:
+    m = re.search(r'\"conversation_?id\"\s*:\s*\"([a-f0-9-]+)\"', data, re.I)
+    if m: cid = m.group(1)
+print(cid or '')
+" <<<"$spawn" 2>/dev/null || true)"
     if [[ -n "$conv_id" ]]; then
       if (( KEEP_CONVERSATION )); then
         dim "spawned conversation ID: $conv_id (kept)"
       else
-        rm -rf ~/.gemini/antigravity/conversations/"$conv_id.db" ~/.gemini/antigravity/brain/"$conv_id" \
-               ~/.gemini/jetski/conversations/"$conv_id.db" ~/.gemini/jetski/brain/"$conv_id" 2>/dev/null || true
+        python3 -c "
+import glob, os, shutil, sys, time
+cid = sys.argv[1]
+# Wait for the probe subagent to complete its one-step turn before cleaning
+for _ in range(15):
+    time.sleep(0.5)
+    log_file = os.path.expanduser(f'~/.gemini/antigravity/brain/{cid}/.system_generated/logs/transcript.jsonl')
+    if os.path.isfile(log_file):
+        try:
+            with open(log_file, 'r', encoding='utf-8') as f:
+                if 'PLANNER_RESPONSE' in f.read():
+                    break
+        except Exception:
+            pass
+
+time.sleep(0.5)
+for base in ['~/.gemini/antigravity', '~/.gemini/jetski']:
+    for sub in ['annotations', 'conversations', 'brain']:
+        p = os.path.expanduser(f'{base}/{sub}')
+        for match in glob.glob(f'{p}/{cid}*'):
+            if os.path.isdir(match):
+                shutil.rmtree(match, ignore_errors=True)
+            else:
+                try: os.remove(match)
+                except: pass
+" "$conv_id" 2>/dev/null || true
         dim "auto-cleaned probe conversation ($conv_id)"
       fi
     fi

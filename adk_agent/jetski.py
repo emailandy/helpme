@@ -904,9 +904,20 @@ def new_conversation(
         conv_id = ""
         try:
             parsed = json.loads(clean_stdout)
-            conv_id = parsed.get("response", {}).get("conversation_id", "")
+            resp = parsed.get("response", {})
+            conv_id = (
+                resp.get("newConversation", {}).get("conversationId")
+                or resp.get("conversationId")
+                or resp.get("conversation_id")
+                or ""
+            )
         except Exception:
             pass
+
+        if not conv_id:
+            m = re.search(r'"conversation_?id"\s*:\s*"([a-f0-9-]+)"', clean_stdout, re.IGNORECASE)
+            if m:
+                conv_id = m.group(1)
 
         return {
             "success": (res.returncode == 0),

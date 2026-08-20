@@ -126,6 +126,81 @@ Copy `.env.example` to `.env` if you need custom endpoint settings:
 cp .env.example .env
 ```
 
+### 5. Enable Jetski Subagent Spawning (Optional)
+
+Only needed if you want the agent to spawn **isolated Jetski subagents**. The
+assistant runs fine without it — the Jetski tools simply report unavailable.
+
+Subagent spawning requires the agent to run as a **sidecar supervised by the
+Antigravity hub**, which injects session credentials at launch. Credentials are
+never read from `ps`, never written to disk, and rotate automatically.
+
+```bash
+# 1. Generate the sidecar manifest for this machine (paths are per-checkout,
+#    so it is generated locally and written outside the repo).
+python3 adk_agent/scripts/install_sidecar.py
+
+# 2. Enable the sidecar in the hub's user config. This is the step that
+#    actually starts it -- the manifest alone is NOT sufficient.
+cp ~/.gemini/config/config.json ~/.gemini/config/config.json.bak
+python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path.home() / ".gemini/config/config.json"
+d = json.loads(p.read_text())
+d.setdefault("sidecars", {})["claude-coding-agent"] = {
+    "enabled": True,
+    # Which Jetski project the sidecar binds to. Use "outside-of-project" for
+    # a workspace that is not registered in ~/.gemini/config/projects/, or the
+    # project's UUID if it is. Set "allProjects": true to bind to all.
+    "projectId": "outside-of-project",
+}
+p.write_text(json.dumps(d, indent=2) + "\n")
+print("enabled:", d["sidecars"])
+PY
+
+# 3. The hub watcher picks this up within seconds -- no restart required.
+ls ~/.gemini/antigravity/sidecar_data/claude-coding-agent/logs/
+pgrep -f run_ui.py
+```
+
+Verify from a terminal **inside the sidecar's environment**:
+
+```bash
+./adk_agent/scripts/jetski_preflight.sh          # stages 1-3, no side effects
+./adk_agent/scripts/jetski_preflight.sh --full   # + live spawn test, auto-cleaned
+```
+
+Exit `0` means spawning is available. Other codes: `1` environment incomplete,
+`2` server unreachable, `3` authenticated but spawn path blocked.
+
+> **Note:** running the preflight from an ordinary shell will report exit `1`.
+> That is correct — only the hub-spawned sidecar receives the `ANTIGRAVITY_*`
+> variables. Missing credentials are a boundary, not a problem to work around.
+
+#### Three non-obvious requirements
+
+These are undocumented upstream and each produces a distinct, confusing error:
+
+| Requirement | Symptom if wrong |
+| :--- | :--- |
+| Target the **hub** (`--subclient_type hub --enable_sidecars`), not a per-window `ide` server | `projectsStore is nil` |
+| Pass a **registered** project id from `~/.gemini/config/projects/` (a Jetski UUID — *never* a GCP project id, so not `gcloud config get-value project`) | `permission_denied: source project_id "" does not match target project_id "…"` |
+| Do not inherit a stray `ANTIGRAVITY_SOURCE_METADATA` / `ANTIGRAVITY_CONVERSATION_ID` from another session — `agentapi` reads them and infers a sub-conversation spawn | `sender conversation "…" not found` |
+
+Two further gotchas worth knowing:
+
+- A UI sidecar manifest **must** include `ui_config.baseUrl`. Without it the
+  supervisor silently *deletes* the manifest rather than reporting an error.
+- Hub ports and CSRF tokens rotate on **every** hub restart. Anything built on
+  a copied token breaks silently; the sidecar re-inherits fresh values.
+
+To remove the integration:
+
+```bash
+python3 adk_agent/scripts/install_sidecar.py --uninstall
+# then delete the "claude-coding-agent" entry from ~/.gemini/config/config.json
+```
+
 ---
 
 ## 💻 Running the Assistant
@@ -172,12 +247,24 @@ Inside the terminal assistant, use the following commands:
 
 ## 🤖 Jetski Multi-Agent Delegation
 
-The assistant integrates natively with **Jetski / Antigravity** autonomous multi-agent environments using verified gRPC discovery and prompt relay orchestration:
+The assistant integrates with **Jetski / Antigravity** multi-agent environments
+by running as a hub-supervised sidecar. Session credentials are provisioned by
+the supervisor at launch — nothing is scraped from process arguments or
+persisted to disk. See [step 5](#5-enable-jetski-subagent-spawning-optional) to
+enable it.
 
-- **`jetski_doctor`**: Automatically probes listening ports (`lsof`) and classifies servers (`working`, `invalid_token`, `not_grpc`, `unreachable`) while redacting credentials.
-- **`jetski_conversations`**: Reads recent session history from `state.vscdb` to identify active conversations for task delegation.
-- **`jetski_spawn`**: Wraps prompts into strict verbatim relay envelopes forwarded to live IDE tabs.
-- **`jetski_watch`**: Automatically tracks git commit transitions and status changes until completion.
+- **`jetski_new_task` / `jetski_spawn`**: Create a genuinely **isolated**
+  subagent conversation via `agentapi new-conversation`, routed through the hub
+  with its own independent lifecycle.
+- **`jetski_doctor`**: Probes listening ports and classifies servers
+  (`working`, `invalid_token`, `not_grpc`, `unreachable`), redacting credentials.
+- **`jetski_conversations`**: Lists recent conversations for inspection.
+- **`jetski_watch`**: Tracks git commits and status changes until HEAD moves.
+  Detects commits, **not** stalls — a human must supervise a looping agent.
+- **`jetski_relay_injection`**: *Gated fallback.* Injects an instruction into an
+  **existing** conversation via `send-message`. This is not spawning: there is
+  no isolation, no independent lifecycle, and it mutates a session that did not
+  opt in. Requires an explicit `allow_relay: true` and should be a last resort.
 
 📖 See **[docs/MULTI_AGENT.md](file:///Users/emailandy/Documents/Code/Claude%20Coding%20Agent/docs/MULTI_AGENT.md)** for the complete 8-phase runbook, port discovery tables, and environment security rules.
 
