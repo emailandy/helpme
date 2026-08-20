@@ -151,7 +151,9 @@ document.addEventListener('DOMContentLoaded', () => {
     await fetchStatus();
     await loadSessionHistory();
     await refreshAllSessionViews();
+    await fetchJetskiStatus();
   }
+
 
   async function fetchStatus() {
     try {
@@ -899,10 +901,12 @@ document.addEventListener('DOMContentLoaded', () => {
       closeSearchModal();
       closeHistoryModal();
       closeSessionDropdown();
+      closeJetskiModal();
       if (statsModal) statsModal.classList.add('hidden');
       if (codeDrawer) codeDrawer.classList.add('translate-x-full');
     }
   });
+
 
   let searchTimeout = null;
   if (searchModalInput && searchResultsList) {
@@ -1332,7 +1336,390 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  // =========================================================================
+  // Jetski / Antigravity Multi-Agent Orchestration UI Logic
+  // =========================================================================
+  const btnJetskiSettings = document.getElementById('btn-jetski-settings');
+  const jetskiStatusDot = document.getElementById('jetski-status-dot');
+  const jetskiModal = document.getElementById('jetski-modal');
+  const btnCloseJetski = document.getElementById('btn-close-jetski');
+  const jetskiModalStatusBadge = document.getElementById('jetski-modal-status-badge');
+  const jetskiMismatchBanner = document.getElementById('jetski-mismatch-banner');
+  const jetskiMismatchTag = document.getElementById('jetski-mismatch-tag');
+
+  const jetskiSummarySource = document.getElementById('jetski-summary-source');
+  const jetskiSummaryAddress = document.getElementById('jetski-summary-address');
+  const jetskiSummaryPid = document.getElementById('jetski-summary-pid');
+  const jetskiSummaryToken = document.getElementById('jetski-summary-token');
+
+  const btnJetskiRediscover = document.getElementById('btn-jetski-rediscover');
+  const jetskiPortsTbody = document.getElementById('jetski-ports-tbody');
+
+  const btnJetskiTestConn = document.getElementById('btn-jetski-test-conn');
+  const jetskiTestVerdict = document.getElementById('jetski-test-verdict');
+
+  const btnToggleManualOverride = document.getElementById('btn-toggle-manual-override');
+  const manualOverrideForm = document.getElementById('manual-override-form');
+  const manualOverrideIcon = document.getElementById('manual-override-icon');
+  const jetskiCfgAutodiscover = document.getElementById('jetski-cfg-autodiscover');
+  const jetskiCfgAddress = document.getElementById('jetski-cfg-address');
+  const jetskiCfgToken = document.getElementById('jetski-cfg-token');
+  const jetskiCfgConv = document.getElementById('jetski-cfg-conv');
+  const btnJetskiClearCfg = document.getElementById('btn-jetski-clear-cfg');
+  const btnJetskiSaveCfg = document.getElementById('btn-jetski-save-cfg');
+
+  const jetskiConversationsList = document.getElementById('jetski-conversations-list');
+
+  function openJetskiModal() {
+    if (jetskiModal) {
+      jetskiModal.classList.remove('hidden');
+      fetchJetskiStatus();
+      loadJetskiConversations();
+    }
+  }
+
+  function closeJetskiModal() {
+    if (jetskiModal) {
+      jetskiModal.classList.add('hidden');
+    }
+  }
+
+  if (btnJetskiSettings) btnJetskiSettings.addEventListener('click', openJetskiModal);
+  if (btnCloseJetski) btnCloseJetski.addEventListener('click', closeJetskiModal);
+
+  // Toggle manual overrides accordion
+  if (btnToggleManualOverride && manualOverrideForm) {
+    btnToggleManualOverride.addEventListener('click', () => {
+      manualOverrideForm.classList.toggle('hidden');
+      if (manualOverrideIcon) {
+        manualOverrideIcon.classList.toggle('rotate-180');
+      }
+    });
+  }
+
+  async function fetchJetskiStatus() {
+    try {
+      const res = await fetch('/api/jetski/status');
+      if (!res.ok) return;
+      const data = await res.json();
+      updateJetskiUI(data);
+    } catch (e) {
+      console.error('Failed to fetch Jetski status:', e);
+      if (jetskiStatusDot) jetskiStatusDot.className = 'w-2 h-2 rounded-full bg-red-500';
+    }
+  }
+
+  function updateJetskiUI(data) {
+    if (!data || !data.resolved) return;
+    const resolved = data.resolved;
+    const cfg = data.config || {};
+
+    const hasAddr = Boolean(resolved.address);
+    const hasToken = Boolean(resolved.is_token_set);
+    const wsMatch = Boolean(resolved.workspace_match);
+    const source = resolved.source || 'none';
+
+    // 1. Update Header Dot & Modal Badge
+    if (jetskiStatusDot) {
+      if (hasAddr && hasToken && (wsMatch || source === 'manual' || source === 'env')) {
+        jetskiStatusDot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
+        jetskiStatusDot.title = `Jetski Connected (${resolved.address})`;
+      } else if (hasAddr && !wsMatch) {
+        jetskiStatusDot.className = 'w-2 h-2 rounded-full bg-amber-400';
+        jetskiStatusDot.title = `Jetski Connected to Mismatched Workspace (${resolved.address})`;
+      } else if (hasAddr) {
+        jetskiStatusDot.className = 'w-2 h-2 rounded-full bg-amber-400';
+        jetskiStatusDot.title = `Jetski Language Server Reachable (${resolved.address})`;
+      } else {
+        jetskiStatusDot.className = 'w-2 h-2 rounded-full bg-red-500';
+        jetskiStatusDot.title = 'No Working Jetski Language Server';
+      }
+    }
+
+    if (jetskiModalStatusBadge) {
+      if (hasAddr && hasToken && wsMatch) {
+        jetskiModalStatusBadge.className = 'text-[10px] px-2 py-0.5 rounded-full font-mono font-medium bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
+        jetskiModalStatusBadge.textContent = `🟢 Connected (${resolved.address})`;
+      } else if (hasAddr && !wsMatch) {
+        jetskiModalStatusBadge.className = 'text-[10px] px-2 py-0.5 rounded-full font-mono font-medium bg-amber-500/20 text-amber-300 border border-amber-500/30';
+        jetskiModalStatusBadge.textContent = `🟡 Workspace Mismatch (${resolved.address})`;
+      } else if (hasAddr) {
+        jetskiModalStatusBadge.className = 'text-[10px] px-2 py-0.5 rounded-full font-mono font-medium bg-amber-500/20 text-amber-300 border border-amber-500/30';
+        jetskiModalStatusBadge.textContent = `🟡 Port Reachable (${resolved.address})`;
+      } else {
+        jetskiModalStatusBadge.className = 'text-[10px] px-2 py-0.5 rounded-full font-mono font-medium bg-red-500/20 text-red-300 border border-red-500/30';
+        jetskiModalStatusBadge.textContent = '❌ Disconnected';
+      }
+    }
+
+    // 2. Mismatch Banner
+    if (jetskiMismatchBanner) {
+      if (hasAddr && !wsMatch && source === 'auto') {
+        jetskiMismatchBanner.classList.remove('hidden');
+        if (jetskiMismatchTag) jetskiMismatchTag.textContent = resolved.workspace || 'unknown';
+      } else {
+        jetskiMismatchBanner.classList.add('hidden');
+      }
+    }
+
+    // 3. Connection Summary Grid
+    if (jetskiSummarySource) {
+      const sourceLabels = {
+        'env': '⚡ ENV Var',
+        'manual': '🛠️ Manual',
+        'auto': '🤖 Auto',
+        'none': '❌ None'
+      };
+      jetskiSummarySource.textContent = sourceLabels[source] || source;
+    }
+    if (jetskiSummaryAddress) {
+      jetskiSummaryAddress.textContent = resolved.address || '(not resolved)';
+    }
+    if (jetskiSummaryPid) {
+      jetskiSummaryPid.textContent = resolved.pid ? `PID ${resolved.pid}` : '(none)';
+    }
+    if (jetskiSummaryToken) {
+      jetskiSummaryToken.textContent = hasToken ? '●●●●●● (Set)' : 'Missing';
+      jetskiSummaryToken.className = hasToken ? 'font-bold text-emerald-400' : 'font-bold text-red-400';
+    }
+
+    // 4. Fill Manual Config Inputs
+    if (jetskiCfgAutodiscover) {
+      jetskiCfgAutodiscover.checked = (cfg.auto_discover !== false);
+    }
+    if (jetskiCfgAddress && !jetskiCfgAddress.value) {
+      jetskiCfgAddress.value = cfg.address || '';
+    }
+    if (jetskiCfgConv && !jetskiCfgConv.value) {
+      jetskiCfgConv.value = cfg.conversation_id || '';
+    }
+
+    // 5. Render Probed Ports Table
+    if (resolved.probed_ports && resolved.probed_ports.length > 0) {
+      renderPortsTable(resolved.probed_ports, resolved.pid, wsMatch);
+    }
+  }
+
+  function renderPortsTable(ports, pid, defaultWsMatch) {
+    if (!jetskiPortsTbody) return;
+    jetskiPortsTbody.innerHTML = '';
+
+    if (!ports || ports.length === 0) {
+      jetskiPortsTbody.innerHTML = '<tr><td colspan="5" class="p-4 text-center text-slate-500 font-sans">No candidate ports discovered.</td></tr>';
+      return;
+    }
+
+    ports.forEach(p => {
+      const tr = document.createElement('tr');
+      tr.className = 'hover:bg-dark-hover/40 transition-colors';
+
+      const isWorking = Boolean(p.is_working);
+      const statusIcon = isWorking ? '🟢' : (p.status === 'invalid_token' ? '🟡' : '⚪');
+      const statusClass = isWorking ? 'text-emerald-400 font-bold' : (p.status === 'invalid_token' ? 'text-amber-400' : 'text-slate-400');
+      const wsMatchText = (p.workspace_match !== undefined ? p.workspace_match : defaultWsMatch) ? '✅ Match' : '⚠️ Other';
+
+      tr.innerHTML = `
+        <td class="p-2 pl-3 font-semibold text-cyan-300">${escapeHtml(p.address || `localhost:${p.port}`)}</td>
+        <td class="p-2 text-slate-400">${p.pid || pid || '--'}</td>
+        <td class="p-2 text-slate-300 text-[10px]">${wsMatchText}</td>
+        <td class="p-2 ${statusClass}">${statusIcon} ${escapeHtml(p.status || 'unknown')}</td>
+        <td class="p-2 pr-3 text-slate-400 truncate max-w-xs" title="${escapeHtml(p.classification || '')}">${escapeHtml(p.classification || '--')}</td>
+      `;
+      jetskiPortsTbody.appendChild(tr);
+    });
+  }
+
+  // Re-discover Button Handler
+  if (btnJetskiRediscover) {
+    btnJetskiRediscover.addEventListener('click', async () => {
+      btnJetskiRediscover.disabled = true;
+      btnJetskiRediscover.innerHTML = '<i data-lucide="loader-2" class="w-3 h-3 animate-spin"></i><span>Scanning...</span>';
+      if (window.lucide) window.lucide.createIcons({ root: btnJetskiRediscover });
+
+      try {
+        const res = await fetch('/api/jetski/discover', { method: 'POST' });
+        const data = await res.json();
+        if (data.probed_ports) {
+          renderPortsTable(data.probed_ports, data.recommended?.pid, data.recommended?.workspace_match);
+        }
+        await fetchJetskiStatus();
+      } catch (err) {
+        alert(`Auto-discovery error: ${err.message}`);
+      } finally {
+        btnJetskiRediscover.disabled = false;
+        btnJetskiRediscover.innerHTML = '<i data-lucide="refresh-cw" class="w-3 h-3"></i><span>Re-discover</span>';
+        if (window.lucide) window.lucide.createIcons({ root: btnJetskiRediscover });
+      }
+    });
+  }
+
+  // Test Connection Button Handler
+  if (btnJetskiTestConn) {
+    btnJetskiTestConn.addEventListener('click', async () => {
+      btnJetskiTestConn.disabled = true;
+      btnJetskiTestConn.innerHTML = '<i data-lucide="loader-2" class="w-3 h-3 animate-spin"></i><span>Probing...</span>';
+      if (window.lucide) window.lucide.createIcons({ root: btnJetskiTestConn });
+
+      if (jetskiTestVerdict) {
+        jetskiTestVerdict.innerHTML = '<span class="text-slate-400 animate-pulse">Sending authentication probe to language server...</span>';
+      }
+
+      try {
+        const manualAddr = jetskiCfgAddress ? jetskiCfgAddress.value.trim() : '';
+        const manualToken = jetskiCfgToken ? jetskiCfgToken.value.trim() : '';
+
+        const payload = {};
+        if (manualAddr) payload.address = manualAddr;
+        if (manualToken) payload.token = manualToken;
+
+        const res = await fetch('/api/jetski/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+
+        if (jetskiTestVerdict) {
+          const isSuccess = data.success;
+          const bgClass = isSuccess ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-red-500/10 border-red-500/30 text-red-300';
+          jetskiTestVerdict.className = `p-2.5 rounded-lg border text-[11px] font-mono space-y-1 ${bgClass}`;
+          jetskiTestVerdict.innerHTML = `
+            <div class="font-bold flex items-center gap-1.5">
+              <span>${escapeHtml(data.verdict || 'Result received')}</span>
+            </div>
+            <div class="text-[10px] opacity-80">Target: ${escapeHtml(data.address || 'none')} • Status: ${escapeHtml(data.status || 'unknown')}</div>
+          `;
+        }
+        await fetchJetskiStatus();
+      } catch (err) {
+        if (jetskiTestVerdict) {
+          jetskiTestVerdict.className = 'p-2.5 rounded-lg border bg-red-500/10 border-red-500/30 text-red-300 text-[11px] font-mono';
+          jetskiTestVerdict.textContent = `Test connection failed: ${err.message}`;
+        }
+      } finally {
+        btnJetskiTestConn.disabled = false;
+        btnJetskiTestConn.innerHTML = '<i data-lucide="play" class="w-3 h-3"></i><span>Test Connection</span>';
+        if (window.lucide) window.lucide.createIcons({ root: btnJetskiTestConn });
+      }
+    });
+  }
+
+  // Save Configuration Handler
+  if (btnJetskiSaveCfg) {
+    btnJetskiSaveCfg.addEventListener('click', async () => {
+      const address = jetskiCfgAddress ? jetskiCfgAddress.value.trim() : '';
+      const token = jetskiCfgToken ? jetskiCfgToken.value.trim() : '';
+      const convId = jetskiCfgConv ? jetskiCfgConv.value.trim() : '';
+      const autoDiscover = jetskiCfgAutodiscover ? jetskiCfgAutodiscover.checked : true;
+
+      btnJetskiSaveCfg.disabled = true;
+      try {
+        const res = await fetch('/api/jetski/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            address: address || null,
+            token: token || null,
+            conversation_id: convId || null,
+            auto_discover: autoDiscover
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Save failed');
+
+        if (jetskiCfgToken) jetskiCfgToken.value = ''; // clear sensitive token from input view
+        await fetchJetskiStatus();
+        alert('Jetski configuration saved to ~/.claude_coding_agent/jetski_config.json (permissions: 0600).');
+      } catch (err) {
+        alert(`Failed to save configuration: ${err.message}`);
+      } finally {
+        btnJetskiSaveCfg.disabled = false;
+      }
+    });
+  }
+
+  // Clear Configuration Handler
+  if (btnJetskiClearCfg) {
+    btnJetskiClearCfg.addEventListener('click', async () => {
+      if (!confirm('Clear all manual Jetski overrides and restore default auto-discovery?')) return;
+      try {
+        const res = await fetch('/api/jetski/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            address: '',
+            token: '',
+            conversation_id: '',
+            auto_discover: true
+          })
+        });
+        if (jetskiCfgAddress) jetskiCfgAddress.value = '';
+        if (jetskiCfgToken) jetskiCfgToken.value = '';
+        if (jetskiCfgConv) jetskiCfgConv.value = '';
+        if (jetskiCfgAutodiscover) jetskiCfgAutodiscover.checked = true;
+
+        await fetchJetskiStatus();
+        alert('Manual overrides cleared. Auto-discovery restored.');
+      } catch (err) {
+        alert(`Failed to clear overrides: ${err.message}`);
+      }
+    });
+  }
+
+  // Load Recent Conversations Handler
+  async function loadJetskiConversations() {
+    if (!jetskiConversationsList) return;
+    try {
+      const res = await fetch('/api/jetski/conversations?limit=10');
+      if (!res.ok) return;
+      const data = await res.json();
+      const convs = data.conversations || [];
+
+      jetskiConversationsList.innerHTML = '';
+      if (!convs.length) {
+        jetskiConversationsList.innerHTML = '<div class="text-slate-500 p-3 text-center text-xs">No active conversation history found in state.vscdb.</div>';
+        return;
+      }
+
+      convs.forEach((c, idx) => {
+        const row = document.createElement('div');
+        row.className = 'p-2 rounded-lg bg-dark-card/50 border border-dark-border hover:border-slate-600 flex items-center justify-between transition-colors text-xs font-mono';
+        
+        const isLive = Boolean(c.is_live);
+        const liveBadge = isLive 
+          ? '<span class="px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold border border-emerald-500/30">🟢 LIVE</span>' 
+          : '<span class="text-slate-500 text-[10px]">Dormant</span>';
+
+        row.innerHTML = `
+          <div class="flex items-center gap-2 overflow-hidden flex-1 pr-2">
+            ${liveBadge}
+            <span class="text-slate-200 truncate font-semibold">${escapeHtml(c.id)}</span>
+            <span class="text-[10px] text-slate-500 font-sans">• ${escapeHtml(c.last_finished_iso || '')}</span>
+          </div>
+          <button class="btn-use-relay px-2 py-0.5 rounded bg-dark-sidebar hover:bg-cyan-600 text-slate-300 hover:text-white border border-dark-border text-[10px] font-sans transition-colors" title="Copy or set as relay UUID">
+            Select
+          </button>
+        `;
+
+        const btnUse = row.querySelector('.btn-use-relay');
+        if (btnUse) {
+          btnUse.addEventListener('click', () => {
+            if (jetskiCfgConv) jetskiCfgConv.value = c.id;
+            navigator.clipboard.writeText(c.id);
+            btnUse.textContent = 'Selected!';
+            setTimeout(() => { btnUse.textContent = 'Select'; }, 1500);
+          });
+        }
+
+        jetskiConversationsList.appendChild(row);
+      });
+    } catch (e) {
+      console.error('Failed to load Jetski conversations:', e);
+    }
+  }
+
   function scrollToBottom() {
+
     if (chatMessages) {
       chatMessages.scrollTop = chatMessages.scrollHeight;
     }

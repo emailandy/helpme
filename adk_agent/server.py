@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from adk_agent.config import AgentConfig
 from adk_agent.agent import CodingAssistantAgent
+import adk_agent.jetski as jetski
 
 
 # Request / Response Schemas
@@ -45,6 +46,18 @@ class SessionCreateRequest(BaseModel):
 
 class SessionSwitchRequest(BaseModel):
     session_id: str
+
+
+class JetskiConfigRequest(BaseModel):
+    address: Optional[str] = None
+    token: Optional[str] = None
+    conversation_id: Optional[str] = None
+    auto_discover: bool = True
+
+
+class JetskiTestRequest(BaseModel):
+    address: Optional[str] = None
+    token: Optional[str] = None
 
 
 def create_app(config: Optional[AgentConfig] = None, save_dir: Optional[str] = None) -> FastAPI:
@@ -441,6 +454,206 @@ def create_app(config: Optional[AgentConfig] = None, save_dir: Optional[str] = N
                 "X-Accel-Buffering": "no"
             }
         )
+
+    # Jetski Orchestration API Endpoints
+    @app.get("/api/jetski/status")
+    async def get_jetski_status():
+        """Retrieve current Jetski integration status, resolution, and candidate servers."""
+        repo_root = agent.snapshot.root_path if agent.snapshot else os.getcwd()
+        creds = jetski.resolve_credentials(repo_root)
+        cfg = jetski.load_config()
+        live_conv = jetski.get_live_conversation()
+
+        safe_resolved = {
+            "address": creds.get("address"),
+            "source": creds.get("source"),
+            "pid": creds.get("pid"),
+            "workspace": creds.get("workspace"),
+            "workspace_match": creds.get("workspace_match", False),
+            "is_token_set": creds.get("is_token_set", False),
+            "probed_ports": creds.get("probed_ports", [])
+        }
+
+        safe_config = {
+            "address": cfg.get("address"),
+            "has_token": bool(cfg.get("token")),
+            "conversation_id": cfg.get("conversation_id"),
+            "auto_discover": cfg.get("auto_discover", True)
+        }
+
+        return {
+            "success": True,
+            "resolved": safe_resolved,
+            "config": safe_config,
+            "active_repo_root": repo_root,
+            "live_conversation_id": live_conv
+        }
+
+    @app.post("/api/jetski/discover")
+    async def discover_jetski():
+        """Force a fresh auto-discovery sweep across language servers and ports."""
+        repo_root = agent.snapshot.root_path if agent.snapshot else os.getcwd()
+        servers = jetski.discover_language_servers()
+        probed = jetski.discover_ports(repo_root=repo_root)
+
+        safe_servers = []
+        for s in servers:
+            ws_tag = s.get("workspace_tag")
+            safe_servers.append({
+                "pid": s.get("pid"),
+                "workspace_tag": ws_tag,
+                "workspace_match": jetski.matches_workspace(ws_tag, repo_root),
+                "ports": s.get("ports", []),
+                "has_token": bool(s.get("csrf_token"))
+            })
+
+        creds = jetski.resolve_credentials(repo_root)
+        return {
+            "success": True,
+            "active_repo_root": repo_root,
+            "servers": safe_servers,
+            "probed_ports": probed,
+            "recommended": {
+                "address": creds.get("address"),
+                "pid": creds.get("pid"),
+                "source": creds.get("source"),
+                "workspace_match": creds.get("workspace_match", False),
+                "is_token_set": creds.get("is_token_set", False)
+            }
+        }
+
+    @app.post("/api/jetski/config")
+    async def update_jetski_config(req: JetskiConfigRequest):
+        """Save manual configuration override to ~/.claude_coding_agent/jetski_config.json."""
+        existing_cfg = jetski.load_config()
+
+        new_cfg: Dict[str, Any] = {
+            "auto_discover": req.auto_discover
+        }
+
+        if req.address is not None:
+            new_cfg["address"] = req.address.strip() if req.address.strip() else None
+        else:
+            new_cfg["address"] = existing_cfg.get("address")
+
+        if req.token is not None:
+            new_cfg["token"] = req.token.strip() if req.token.strip() else None
+        else:
+            new_cfg["token"] = existing_cfg.get("token")
+
+        if req.conversation_id is not None:
+            new_cfg["conversation_id"] = req.conversation_id.strip() if req.conversation_id.strip() else None
+        else:
+            new_cfg["conversation_id"] = existing_cfg.get("conversation_id")
+
+        saved = jetski.save_config(new_cfg)
+        if not saved:
+            raise HTTPException(status_code=500, detail="Failed to persist Jetski configuration to disk.")
+
+        repo_root = agent.snapshot.root_path if agent.snapshot else os.getcwd()
+        creds = jetski.resolve_credentials(repo_root)
+
+        return {
+            "success": True,
+            "saved": True,
+            "config": {
+                "address": new_cfg.get("address"),
+                "has_token": bool(new_cfg.get("token")),
+                "conversation_id": new_cfg.get("conversation_id"),
+                "auto_discover": new_cfg.get("auto_discover", True)
+            },
+            "resolved": {
+                "address": creds.get("address"),
+                "source": creds.get("source"),
+                "pid": creds.get("pid"),
+                "workspace": creds.get("workspace"),
+                "workspace_match": creds.get("workspace_match", False),
+                "is_token_set": creds.get("is_token_set", False)
+            }
+        }
+
+    @app.get("/api/jetski/conversations")
+    async def get_jetski_conversations(limit: int = 15):
+        """List recent Jetski / Antigravity conversations from state.vscdb."""
+        convs = jetski.list_conversations(limit=limit)
+        return {
+            "success": True,
+            "total": len(convs),
+            "conversations": [
+                {
+                    "id": c.get("id"),
+                    "last_finished_iso": c.get("last_finished_iso"),
+                    "timestamp_ms": c.get("timestamp_ms"),
+                    "is_live": (idx == 0)
+                }
+                for idx, c in enumerate(convs)
+            ]
+        }
+
+    @app.post("/api/jetski/test")
+    async def test_jetski_connection(req: JetskiTestRequest):
+        """Test connection and authentication to a language server address."""
+        repo_root = agent.snapshot.root_path if agent.snapshot else os.getcwd()
+
+        target_addr = req.address
+        target_token = req.token
+
+        if not target_addr:
+            creds = jetski.resolve_credentials(repo_root)
+            target_addr = creds.get("address")
+            if not target_token:
+                target_token = creds.get("token")
+
+        if not target_addr:
+            return {
+                "success": False,
+                "address": None,
+                "status": "unconfigured",
+                "classification": "No language server address configured or discovered.",
+                "verdict": "❌ No language server address available to test."
+            }
+
+        port = None
+        if ":" in target_addr:
+            try:
+                port = int(target_addr.split(":")[-1])
+            except ValueError:
+                pass
+        elif target_addr.isdigit():
+            port = int(target_addr)
+
+        if port is None:
+            return {
+                "success": False,
+                "address": target_addr,
+                "status": "invalid_address",
+                "classification": f"Invalid address format: '{target_addr}'",
+                "verdict": "❌ Address format invalid. Expected localhost:<port> or <port>."
+            }
+
+        probe_result = jetski.probe_port(port, csrf_token=target_token)
+        is_working = probe_result.get("is_working", False)
+        status = probe_result.get("status", "unknown")
+        classification = probe_result.get("classification", "")
+
+        verdict_map = {
+            "working": "✅ Connected successfully! Authenticated Jetski language server.",
+            "invalid_token": "⚠️ Port reachable, but CSRF token was rejected or invalid.",
+            "not_grpc": "⚪ Port reachable, but returned HTTP/inspector preface (not gRPC).",
+            "unreachable": "❌ Connection refused or server unreachable on this port.",
+            "timeout": "⏱️ Connection timed out while probing port.",
+            "unprobed": "❌ agentapi binary not found in PATH."
+        }
+        verdict = verdict_map.get(status, f"Status: {status} ({classification})")
+
+        return {
+            "success": is_working,
+            "address": probe_result.get("address"),
+            "port": port,
+            "status": status,
+            "classification": classification,
+            "verdict": verdict
+        }
 
     # Static UI Files
     if static_dir.exists():
