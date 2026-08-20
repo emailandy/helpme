@@ -508,6 +508,100 @@ def test_jetski_server_api_routes():
     print("✓ All 5 Jetski FastAPI endpoints verified with strict token redaction")
 
 
+def test_resolve_project_id_schemas():
+    print("\nTesting resolve_project_id with multi-schema fixtures and URL decoding...")
+    import tempfile
+    import json
+    from pathlib import Path
+    import adk_agent.jetski as jetski
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+
+        # 1. Flat folderUri, no spaces
+        proj1 = {
+            "id": "proj-flat-no-space-1111",
+            "name": "Flat No Space",
+            "projectResources": {
+                "resources": [
+                    {"folderUri": "file:///tmp/repos/alpha_project"}
+                ]
+            }
+        }
+        (tmp_path / "proj1.json").write_text(json.dumps(proj1))
+
+        # 2. Nested gitFolder.folderUri
+        proj2 = {
+            "id": "proj-nested-gitfolder-2222",
+            "name": "Nested GitFolder",
+            "projectResources": {
+                "resources": [
+                    {"gitFolder": {"folderUri": "file:///tmp/repos/beta_project"}}
+                ]
+            }
+        }
+        (tmp_path / "proj2.json").write_text(json.dumps(proj2))
+
+        # 3. Flat folderUri with %20 space
+        proj3 = {
+            "id": "proj-flat-space-3333",
+            "name": "Flat With Space",
+            "projectResources": {
+                "resources": [
+                    {"folderUri": "file:///tmp/repos/Gamma%20Project"}
+                ]
+            }
+        }
+        (tmp_path / "proj3.json").write_text(json.dumps(proj3))
+
+        # 4. Nested gitFolder with %20 space
+        proj4 = {
+            "id": "proj-nested-space-4444",
+            "name": "Nested With Space",
+            "projectResources": {
+                "resources": [
+                    {"gitFolder": {"folderUri": "file:///tmp/repos/Delta%20Sub%20Project"}}
+                ]
+            }
+        }
+        (tmp_path / "proj4.json").write_text(json.dumps(proj4))
+
+        # Clean env if set
+        old_env_proj = os.environ.pop("ANTIGRAVITY_PROJECT_ID", None)
+        try:
+            # Case 1
+            res1 = jetski.resolve_project_id("/tmp/repos/alpha_project", projects_dir=tmp_path)
+            assert res1 == "proj-flat-no-space-1111", f"Expected proj1, got {res1}"
+
+            # Case 2
+            res2 = jetski.resolve_project_id("/tmp/repos/beta_project", projects_dir=tmp_path)
+            assert res2 == "proj-nested-gitfolder-2222", f"Expected proj2, got {res2}"
+
+            # Case 3
+            res3 = jetski.resolve_project_id("/tmp/repos/Gamma Project", projects_dir=tmp_path)
+            assert res3 == "proj-flat-space-3333", f"Expected proj3, got {res3}"
+
+            # Case 4
+            res4 = jetski.resolve_project_id("/tmp/repos/Delta Sub Project", projects_dir=tmp_path)
+            assert res4 == "proj-nested-space-4444", f"Expected proj4, got {res4}"
+
+            # Case 5: Unregistered path
+            res5 = jetski.resolve_project_id("/tmp/repos/unregistered_xyz", projects_dir=tmp_path)
+            assert res5 == "outside-of-project", f"Expected outside-of-project, got {res5}"
+
+            # Case 6: Env precedence check
+            os.environ["ANTIGRAVITY_PROJECT_ID"] = "override-env-id-9999"
+            res_env = jetski.resolve_project_id("/tmp/repos/alpha_project", projects_dir=tmp_path)
+            assert res_env == "override-env-id-9999", f"Expected override-env-id-9999, got {res_env}"
+        finally:
+            if old_env_proj is not None:
+                os.environ["ANTIGRAVITY_PROJECT_ID"] = old_env_proj
+            else:
+                os.environ.pop("ANTIGRAVITY_PROJECT_ID", None)
+
+    print("✓ Project ID resolution across flat, nested gitFolder, percent-encoded, and unregistered schemas verified")
+
+
 if __name__ == "__main__":
     test_scanner_and_tools()
     test_jetski_key_parsing_and_database()
@@ -519,6 +613,7 @@ if __name__ == "__main__":
     test_jetski_config_persistence_and_file_mode()
     test_jetski_resolution_precedence()
     test_jetski_server_api_routes()
+    test_resolve_project_id_schemas()
     print("\n🎉 ALL TESTS PASSED CLEANLY!")
 
 

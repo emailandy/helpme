@@ -5,6 +5,7 @@ Agent Tool Definitions and Registry for Claude Opus 5.0 Function Calling.
 import os
 import re
 import fnmatch
+import shutil
 import time
 import subprocess
 from datetime import datetime
@@ -951,14 +952,18 @@ class ToolExecutor:
         diff_file_path: Optional[str] = None
     ) -> str:
         """Open a file, line position, or side-by-side diff comparison in Jetski IDE."""
+        bin_name = shutil.which("jetski") or shutil.which("antigravity")
+        if not bin_name:
+            return "Error: Neither 'jetski' nor 'antigravity' executable was found in PATH."
+
         target = self._resolve_path(file_path)
         if diff_file_path:
             diff_target = self._resolve_path(diff_file_path)
-            cmd = ["jetski", "-d", str(target), str(diff_target)]
+            cmd = [bin_name, "-d", str(target), str(diff_target)]
         elif line_number is not None:
-            cmd = ["jetski", "-g", f"{target}:{line_number}"]
+            cmd = [bin_name, "-g", f"{target}:{line_number}"]
         else:
-            cmd = ["jetski", "-r", str(target)]
+            cmd = [bin_name, "-r", str(target)]
 
         try:
             res = subprocess.run(

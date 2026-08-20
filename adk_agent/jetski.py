@@ -23,6 +23,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 
 def redact_token(text: str, token: Optional[str] = None) -> str:
@@ -791,7 +792,7 @@ def send_message(
         }
 
 
-def resolve_project_id(repo_root: Optional[str] = None) -> str:
+def resolve_project_id(repo_root: Optional[str] = None, projects_dir: Optional[Path] = None) -> str:
     """
     Resolve the Jetski project ID from the environment or projects store.
     Defaults to 'outside-of-project' if no matching project UUID is found.
@@ -799,19 +800,22 @@ def resolve_project_id(repo_root: Optional[str] = None) -> str:
     if env_proj := os.environ.get("ANTIGRAVITY_PROJECT_ID"):
         return env_proj
 
-    projects_dir = Path.home() / ".gemini" / "config" / "projects"
-    if projects_dir.is_dir() and repo_root:
+    pdir = projects_dir or (Path.home() / ".gemini" / "config" / "projects")
+    if pdir.is_dir() and repo_root:
         target_path = Path(repo_root).resolve()
-        for f in projects_dir.glob("*.json"):
+        for f in pdir.glob("*.json"):
             if f.name == "outside-of-project.json":
                 continue
             try:
                 with open(f, "r", encoding="utf-8") as pf:
                     data = json.load(pf)
-                for ws in data.get("workspaces", []):
-                    ws_uri = ws.get("uri", "")
+                resources = data.get("projectResources", {}).get("resources", []) or data.get("workspaces", [])
+                for res in resources:
+                    ws_uri = (res.get("folderUri")
+                              or res.get("gitFolder", {}).get("folderUri")
+                              or res.get("uri", ""))
                     if ws_uri.startswith("file://"):
-                        ws_path = Path(ws_uri[7:]).resolve()
+                        ws_path = Path(unquote(ws_uri[7:])).resolve()
                         if target_path == ws_path or target_path in ws_path.parents or ws_path in target_path.parents:
                             return data.get("id", "outside-of-project")
             except Exception:
