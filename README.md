@@ -193,6 +193,19 @@ Two further gotchas worth knowing:
   supervisor silently *deletes* the manifest rather than reporting an error.
 - Hub ports and CSRF tokens rotate on **every** hub restart. Anything built on
   a copied token breaks silently; the sidecar re-inherits fresh values.
+- **Check the `settings` of any project you bind a sidecar to.** Each entry in
+  `~/.gemini/config/projects/` carries its own permission block — e.g.
+  `fileAccessPolicy` (`ALLOW`/`ASK`), `internetPolicy`, and
+  `autoExecutionPolicy` (`EAGER` runs commands without confirmation, `OFF`
+  does not). These are legitimate per-project settings, but a project created
+  *programmatically* inherits whatever the creating process chose rather than
+  what you would pick. Worth a look before granting a subagent that context:
+
+  ```bash
+  for f in ~/.gemini/config/projects/*.json; do
+    python3 -c "import json,sys;d=json.load(open('$f'));print(d['name'], d.get('settings') or '(defaults)')"
+  done
+  ```
 
 To remove the integration:
 

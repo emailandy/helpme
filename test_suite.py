@@ -459,12 +459,31 @@ def test_jetski_server_api_routes():
     assert "probed_ports" in data
 
     # 3. POST /api/jetski/config
-    res = client.post("/api/jetski/config", json={
-        "address": "localhost:65127",
-        "token": "test-override-token",
-        "conversation_id": "test-uuid-conv",
-        "auto_discover": True
-    })
+    #
+    # This endpoint persists to the REAL user config at
+    # ~/.claude_coding_agent/jetski_config.json. Without redirecting it, a test
+    # run silently overwrites the user's live Jetski settings with a dead
+    # address and a fake token -- which then makes the UI's "Test Connection"
+    # fail against a stale port long after the test finished.
+    #
+    # Redirect get_config_path() at the module the server calls into, so the
+    # write lands in a temp dir and the user's real config is untouched.
+    import tempfile
+    from pathlib import Path as _Path
+    import adk_agent.jetski as jetski
+
+    _orig_get_config_path = jetski.get_config_path
+    with tempfile.TemporaryDirectory() as _cfgdir:
+        jetski.get_config_path = lambda: _Path(_cfgdir) / "jetski_config.json"
+        try:
+            res = client.post("/api/jetski/config", json={
+                "address": "localhost:65127",
+                "token": "test-override-token",
+                "conversation_id": "test-uuid-conv",
+                "auto_discover": True
+            })
+        finally:
+            jetski.get_config_path = _orig_get_config_path
     assert res.status_code == 200
     data = res.json()
     assert data.get("success") is True
