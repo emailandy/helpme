@@ -2,15 +2,19 @@
 Jetski & Antigravity Multi-Agent Orchestration Module.
 
 Provides pure Python utilities for:
-1. Discovering active Jetski language server ports and classifying them.
-2. Inspecting orchestration environment variables with guaranteed CSRF token redaction.
-3. Parsing recent conversation history from Jetski's global SQLite state database.
-4. Sending messages to live conversations via the agentapi CLI using explicit inline environment dictionaries.
-5. Formatting subagent prompts into strict relay envelopes.
+1. Discovering active Jetski language server processes and listening ports.
+2. Auto-discovering and extracting workspace tags and session CSRF tokens from process command lines.
+3. Matching language server workspaces against active repository paths with robust normalization.
+4. Credential resolution with strict precedence: env > manual config > auto (matched) > auto (mismatch) > none.
+5. Persisting manual overrides to ~/.claude_coding_agent/jetski_config.json with 0600 file permissions.
+6. Guaranteed CSRF token redaction across all logs, strings, and API payloads.
+7. Parsing recent conversation history from Jetski's global SQLite state database (state.vscdb).
+8. Delegating subagent tasks via explicit inline subprocess environment passing and relay envelopes.
 
 No third-party dependencies — standard library only.
 """
 
+import json
 import os
 import re
 import shutil
@@ -31,13 +35,31 @@ def redact_token(text: str, token: Optional[str] = None) -> str:
     if not text:
         return text
 
-    # If explicit token passed or found in environment, redact exact string
-    active_token = token or os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-    result = text
-    if active_token and len(active_token) > 4:
-        result = result.replace(active_token, "[REDACTED]")
+    tokens_to_redact = set()
+    if token and len(token) > 4:
+        tokens_to_redact.add(token)
 
-    # Redact common env var pattern assignments
+    env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if env_token and len(env_token) > 4:
+        tokens_to_redact.add(env_token)
+
+    result = text
+    for tok in tokens_to_redact:
+        result = result.replace(tok, "[REDACTED]")
+
+    # Redact common CLI flags and env var pattern assignments
+    result = re.sub(
+        r'(--(?:extension_server_)?csrf_token\s+)[a-zA-Z0-9_-]+',
+        r'\1[REDACTED]',
+        result,
+        flags=re.IGNORECASE
+    )
+    result = re.sub(
+        r'(--(?:extension_server_)?csrf_token=)[a-zA-Z0-9_-]+',
+        r'\1[REDACTED]',
+        result,
+        flags=re.IGNORECASE
+    )
     result = re.sub(
         r'(ANTIGRAVITY_CSRF_TOKEN\s*[:=]\s*["\']?)[a-zA-Z0-9_-]+(["\']?)',
         r'\1[REDACTED]\2',
@@ -53,22 +75,160 @@ def redact_token(text: str, token: Optional[str] = None) -> str:
     return result
 
 
-def read_env() -> Dict[str, Any]:
-    """
-    Read Jetski / Antigravity orchestration environment variables.
+def get_config_path() -> Path:
+    """Return the path to the persisted Jetski configuration file."""
+    return Path.home() / ".claude_coding_agent" / "jetski_config.json"
 
-    Returns a dictionary of environment variables with the CSRF token
-    guaranteed to be redacted.
+
+def load_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
     """
-    raw_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-    return {
-        "ANTIGRAVITY_LS_ADDRESS": os.environ.get("ANTIGRAVITY_LS_ADDRESS"),
-        "ANTIGRAVITY_CSRF_TOKEN": "[REDACTED]" if raw_token else None,
-        "ANTIGRAVITY_PROJECT_ID": os.environ.get("ANTIGRAVITY_PROJECT_ID"),
-        "ANTIGRAVITY_CONVERSATION_ID": os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
-        "is_csrf_token_set": bool(raw_token),
-        "is_ls_address_set": bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS")),
-    }
+    Load persisted Jetski manual configuration.
+
+    Fields:
+      - address: Optional[str] (e.g. 'localhost:65127')
+      - token: Optional[str] (CSRF token)
+      - conversation_id: Optional[str] (Relay conversation UUID)
+      - auto_discover: bool (default True)
+    """
+    target = config_path or get_config_path()
+    if not target.exists() or not target.is_file():
+        return {"auto_discover": True}
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {"auto_discover": True}
+        if "auto_discover" not in data:
+            data["auto_discover"] = True
+        return data
+    except Exception:
+        return {"auto_discover": True}
+
+
+def save_config(config_data: Dict[str, Any], config_path: Optional[Path] = None) -> bool:
+    """
+    Save manual configuration to disk with strict 0600 permissions.
+    """
+    target = config_path or get_config_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Open with 0600 file permissions (read/write only by owner)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = os.open(str(target), flags, 0o600)
+        try:
+            with open(fd, "w", encoding="utf-8") as f:
+                json.dump(config_data, f, indent=2)
+        except Exception:
+            os.close(fd)
+            raise
+        # Enforce chmod 0600 explicitly in case the file already existed
+        os.chmod(str(target), 0o600)
+        return True
+    except Exception:
+        return False
+
+
+def extract_csrf_token(pid: int, ps_text: Optional[str] = None) -> Optional[str]:
+    """
+    Extract the CSRF token from the language server process command line args.
+
+    Splits the ps output on whitespace and extracts the argument immediately
+    following the literal '--csrf_token'. Does NOT match '--extension_server_csrf_token'.
+    """
+    if ps_text is None:
+        try:
+            res = subprocess.run(
+                ["ps", "eww", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False
+            )
+            ps_text = res.stdout
+        except Exception:
+            return None
+
+    tokens = ps_text.split()
+    for idx, tok in enumerate(tokens):
+        if tok == "--csrf_token" and idx + 1 < len(tokens):
+            val = tokens[idx + 1].strip()
+            if not val.startswith("--"):
+                return val
+        elif tok.startswith("--csrf_token="):
+            return tok.split("=", 1)[1].strip()
+    return None
+
+
+def extract_workspace_tag(pid: int, ps_text: Optional[str] = None) -> Optional[str]:
+    """
+    Extract the workspace tag from the language server process command line.
+    """
+    if ps_text is None:
+        try:
+            res = subprocess.run(
+                ["ps", "eww", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False
+            )
+            ps_text = res.stdout
+        except Exception:
+            return None
+
+    tokens = ps_text.split()
+    for idx, tok in enumerate(tokens):
+        if tok == "--workspace_id" and idx + 1 < len(tokens):
+            val = tokens[idx + 1].strip()
+            if not val.startswith("--"):
+                return val
+        elif tok.startswith("--workspace_id="):
+            return tok.split("=", 1)[1].strip()
+
+    # Fallback to regex pattern matching workspace tags (e.g. file_Users_...)
+    m = re.search(r"\b(file_[A-Za-z0-9_]+)\b", ps_text)
+    if m:
+        return m.group(1)
+    return None
+
+
+def normalize_workspace_tag(repo_root: str) -> str:
+    """
+    Convert a filesystem path into the workspace tag format used by Jetski.
+    Example: /Users/emailandy/Documents/Code/Claude Coding Agent -> file_Users_emailandy_Documents_Code_Claude_20Coding_20Agent
+    """
+    try:
+        resolved = str(Path(repo_root).resolve())
+    except Exception:
+        resolved = repo_root
+    return "file" + resolved.replace("/", "_").replace(" ", "_20")
+
+
+def matches_workspace(workspace_tag: Optional[str], repo_root: str) -> bool:
+    """
+    Check if a workspace tag corresponds to the specified repo_root directory.
+    Matches exact normalized path or normalized basename substring.
+    """
+    if not workspace_tag or not repo_root:
+        return False
+
+    clean_tag = workspace_tag.strip()
+    expected_tag = normalize_workspace_tag(repo_root).strip()
+
+    if clean_tag == expected_tag:
+        return True
+
+    # Check normalized basename matching
+    try:
+        root_path = Path(repo_root).resolve()
+        base_name = root_path.name
+        normalized_base = base_name.replace(" ", "_20").replace("/", "_")
+        if normalized_base and normalized_base in clean_tag:
+            return True
+    except Exception:
+        pass
+
+    return False
 
 
 def classify_server_response(output_or_error: str) -> Tuple[str, str]:
@@ -76,6 +236,7 @@ def classify_server_response(output_or_error: str) -> Tuple[str, str]:
     Classify a server probe response based on verified error signatures.
 
     Signatures:
+      - 'trajectory not found'              -> Working Jetski language server (authenticated)
       - 'error reading server preface: EOF' -> Not a gRPC endpoint
       - 'invalid CSRF token'                -> Wrong server for current token or invalid token
       - 'project_id is required...' or
@@ -83,7 +244,7 @@ def classify_server_response(output_or_error: str) -> Tuple[str, str]:
     """
     text = output_or_error.strip()
 
-    if any(k in text for k in ["project_id is required", "projectsStore is nil", "projectEnvConfig was provided"]):
+    if any(k in text for k in ["trajectory not found", "project_id is required", "projectsStore is nil", "projectEnvConfig was provided"]):
         return (
             "working",
             "Working Jetski language server (authenticated gRPC endpoint)"
@@ -110,29 +271,92 @@ def classify_server_response(output_or_error: str) -> Tuple[str, str]:
     )
 
 
-def discover_ports(
+def probe_port(
+    port: int,
+    csrf_token: Optional[str] = None,
     agentapi_bin: str = "agentapi",
-    probe_timeout_seconds: float = 3.5
-) -> List[Dict[str, Any]]:
+    timeout_seconds: float = 3.5
+) -> Dict[str, Any]:
     """
-    Discover candidate Jetski/Antigravity listening ports and classify each one.
-
-    Uses `lsof` to find candidate listening TCP ports matching IDE processes,
-    then probes each candidate with `agentapi` to identify the active gRPC server.
+    Probe a candidate port using agentapi get-conversation-metadata probe123
+    and classify the response.
     """
-    candidates: List[int] = []
-    env_port: Optional[int] = None
+    addr = f"localhost:{port}"
+    if not shutil.which(agentapi_bin):
+        return {
+            "address": addr,
+            "port": port,
+            "status": "unprobed",
+            "classification": "agentapi binary not found in PATH",
+            "is_working": False
+        }
 
-    # If env var LS address is known, prioritize its port
-    env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
-    if ":" in env_addr:
-        try:
-            env_port = int(env_addr.split(":")[-1])
-            candidates.append(env_port)
-        except ValueError:
-            pass
+    cmd = [agentapi_bin, "get-conversation-metadata", "probe123"]
+    env = os.environ.copy()
+    env["ANTIGRAVITY_LS_ADDRESS"] = addr
+    if csrf_token:
+        env["ANTIGRAVITY_CSRF_TOKEN"] = csrf_token
 
-    # 1. Run lsof to discover listening TCP ports
+    try:
+        probe_res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            env=env,
+            check=False
+        )
+        combined = f"{probe_res.stdout}\n{probe_res.stderr}"
+        clean_lines = [
+            l for l in combined.splitlines()
+            if not l.startswith("ERROR: logging") and not l.startswith("WARNING")
+        ]
+        clean_text = "\n".join(clean_lines).strip()
+        status, classification = classify_server_response(clean_text)
+        is_working = (status == "working")
+
+        return {
+            "address": addr,
+            "port": port,
+            "status": status,
+            "classification": classification,
+            "is_working": is_working
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "address": addr,
+            "port": port,
+            "status": "timeout",
+            "classification": f"Probe timed out after {timeout_seconds}s",
+            "is_working": False
+        }
+    except Exception as e:
+        return {
+            "address": addr,
+            "port": port,
+            "status": "error",
+            "classification": f"Probe error: {str(e)}",
+            "is_working": False
+        }
+
+
+def discover_language_servers() -> List[Dict[str, Any]]:
+    """
+    Discover candidate Jetski/Antigravity language server processes via lsof and ps.
+
+    Returns a list of dicts:
+      [
+        {
+          "pid": int,
+          "ports": [int, ...],
+          "workspace_tag": str | None,
+          "csrf_token": str | None
+        },
+        ...
+      ]
+    """
+    pid_ports: Dict[int, List[int]] = {}
+
     try:
         res = subprocess.run(
             ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"],
@@ -142,97 +366,219 @@ def discover_ports(
             check=False
         )
         for line in res.stdout.splitlines():
-            if re.search(r"language_|jetski|antigrav|Electron", line, re.IGNORECASE):
-                m = re.search(r":(\d+)\s+\(LISTEN\)", line)
-                if m:
-                    candidates.append(int(m.group(1)))
+            if re.search(r"language_", line, re.IGNORECASE):
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        pid = int(parts[1])
+                    except ValueError:
+                        continue
+                    m = re.search(r":(\d+)\s+\(LISTEN\)", line)
+                    if m:
+                        port = int(m.group(1))
+                        if pid not in pid_ports:
+                            pid_ports[pid] = []
+                        if port not in pid_ports[pid]:
+                            pid_ports[pid].append(port)
     except Exception:
         pass
 
-    # Preserve order with env_port first if present, then sorted others
-    seen = set()
-    ordered_ports: List[int] = []
-    if env_port and env_port in candidates:
-        ordered_ports.append(env_port)
-        seen.add(env_port)
-    for p in sorted(candidates):
-        if p not in seen:
-            ordered_ports.append(p)
-            seen.add(p)
+    servers: List[Dict[str, Any]] = []
+    for pid, ports in pid_ports.items():
+        ports.sort()
+        csrf_tok = extract_csrf_token(pid)
+        ws_tag = extract_workspace_tag(pid)
+        servers.append({
+            "pid": pid,
+            "ports": ports,
+            "workspace_tag": ws_tag,
+            "csrf_token": csrf_tok
+        })
 
-    if not ordered_ports:
-        return []
+    return servers
 
-    # Check if agentapi is available
-    has_agentapi = bool(shutil.which(agentapi_bin))
 
-    results: List[Dict[str, Any]] = []
-    csrf_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
+def resolve_credentials(repo_root: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Resolve Jetski credentials with strict precedence:
+      1. Explicit environment variables (ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN)
+      2. Saved manual configuration (~/.claude_coding_agent/jetski_config.json)
+      3. AUTO-DISCOVERY matching the current repo root
+      4. Auto-discovery of any working server (flagged with workspace_match=False)
+      5. None
 
-    for port in ordered_ports:
-        addr = f"localhost:{port}"
-        if not has_agentapi:
-            results.append({
-                "address": addr,
-                "port": port,
-                "status": "unprobed",
-                "classification": "agentapi binary not found in PATH",
-                "is_working": False
-            })
-            continue
+    Returns dict:
+      {
+        "address": str | None,
+        "token": str | None,
+        "pid": int | None,
+        "source": "env" | "auto" | "manual" | "none",
+        "workspace": str | None,
+        "workspace_match": bool,
+        "is_token_set": bool,
+        "probed_ports": List[Dict[str, Any]]
+      }
+    """
+    target_root = repo_root or os.getcwd()
+    probed_ports_all: List[Dict[str, Any]] = []
 
-        cmd = [agentapi_bin, "new-conversation", "probe"]
-        env = os.environ.copy()
-        env["ANTIGRAVITY_LS_ADDRESS"] = addr
-        if csrf_token:
-            env["ANTIGRAVITY_CSRF_TOKEN"] = csrf_token
+    # 1. Explicit Environment Variables
+    env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+    env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if env_addr:
+        return {
+            "address": env_addr,
+            "token": env_token,
+            "pid": None,
+            "source": "env",
+            "workspace": None,
+            "workspace_match": True,
+            "is_token_set": bool(env_token),
+            "probed_ports": []
+        }
 
-        try:
-            probe_res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=probe_timeout_seconds,
-                env=env,
-                check=False
-            )
-            combined = f"{probe_res.stdout}\n{probe_res.stderr}"
-            # Filter gRPC debug lines
-            clean_lines = [
-                l for l in combined.splitlines()
-                if not l.startswith("ERROR: logging") and not l.startswith("WARNING")
-            ]
-            clean_text = "\n".join(clean_lines).strip()
-            status, classification = classify_server_response(clean_text)
-            is_working = (status == "working")
+    # 2. Saved Manual Config (if manual override is set)
+    cfg = load_config()
+    manual_addr = cfg.get("address")
+    manual_token = cfg.get("token")
+    auto_discover_enabled = cfg.get("auto_discover", True)
 
-            results.append({
-                "address": addr,
-                "port": port,
-                "status": status,
-                "classification": classification,
-                "is_working": is_working
-            })
-        except subprocess.TimeoutExpired:
-            results.append({
-                "address": addr,
-                "port": port,
-                "status": "timeout",
-                "classification": f"Probe timed out after {probe_timeout_seconds}s",
-                "is_working": False
-            })
-        except Exception as e:
-            results.append({
-                "address": addr,
-                "port": port,
-                "status": "error",
-                "classification": f"Probe error: {str(e)}",
-                "is_working": False
-            })
+    if manual_addr:
+        return {
+            "address": manual_addr,
+            "token": manual_token,
+            "pid": None,
+            "source": "manual",
+            "workspace": None,
+            "workspace_match": True,
+            "is_token_set": bool(manual_token),
+            "probed_ports": []
+        }
+
+    # If auto-discovery is disabled and no manual address, return none
+    if not auto_discover_enabled:
+        return {
+            "address": None,
+            "token": None,
+            "pid": None,
+            "source": "none",
+            "workspace": None,
+            "workspace_match": False,
+            "is_token_set": False,
+            "probed_ports": []
+        }
+
+    # 3 & 4. Auto-Discovery
+    servers = discover_language_servers()
+
+    matching_servers: List[Dict[str, Any]] = []
+    other_servers: List[Dict[str, Any]] = []
+
+    for s in servers:
+        ws_tag = s.get("workspace_tag")
+        if matches_workspace(ws_tag, target_root):
+            matching_servers.append(s)
+        else:
+            other_servers.append(s)
+
+    # 3. Try matching servers first
+    for s in matching_servers:
+        tok = s.get("csrf_token")
+        for port in s.get("ports", []):
+            res = probe_port(port, csrf_token=tok)
+            probed_ports_all.append(res)
+            if res.get("is_working"):
+                return {
+                    "address": res.get("address"),
+                    "token": tok,
+                    "pid": s.get("pid"),
+                    "source": "auto",
+                    "workspace": s.get("workspace_tag"),
+                    "workspace_match": True,
+                    "is_token_set": bool(tok),
+                    "probed_ports": probed_ports_all
+                }
+
+    # 4. Fallback to other discovered servers (workspace mismatch)
+    for s in other_servers:
+        tok = s.get("csrf_token")
+        for port in s.get("ports", []):
+            res = probe_port(port, csrf_token=tok)
+            probed_ports_all.append(res)
+            if res.get("is_working"):
+                return {
+                    "address": res.get("address"),
+                    "token": tok,
+                    "pid": s.get("pid"),
+                    "source": "auto",
+                    "workspace": s.get("workspace_tag"),
+                    "workspace_match": False,
+                    "is_token_set": bool(tok),
+                    "probed_ports": probed_ports_all
+                }
+
+    # 5. None
+    return {
+        "address": None,
+        "token": None,
+        "pid": None,
+        "source": "none",
+        "workspace": None,
+        "workspace_match": False,
+        "is_token_set": False,
+        "probed_ports": probed_ports_all
+    }
+
+
+def read_env(repo_root: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Read Jetski / Antigravity orchestration credentials with guaranteed token redaction.
+    """
+    creds = resolve_credentials(repo_root)
+    raw_token = creds.get("token")
+    return {
+        "ANTIGRAVITY_LS_ADDRESS": creds.get("address"),
+        "ANTIGRAVITY_CSRF_TOKEN": "[REDACTED]" if raw_token else None,
+        "ANTIGRAVITY_PROJECT_ID": os.environ.get("ANTIGRAVITY_PROJECT_ID"),
+        "ANTIGRAVITY_CONVERSATION_ID": os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
+        "source": creds.get("source"),
+        "pid": creds.get("pid"),
+        "workspace": creds.get("workspace"),
+        "workspace_match": creds.get("workspace_match", False),
+        "is_csrf_token_set": bool(raw_token),
+        "is_ls_address_set": bool(creds.get("address")),
+        "probed_ports": creds.get("probed_ports", [])
+    }
+
+
+def discover_ports(
+    agentapi_bin: str = "agentapi",
+    probe_timeout_seconds: float = 3.5,
+    repo_root: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """
+    Discover candidate Jetski/Antigravity listening ports and classify each one.
+    """
+    servers = discover_language_servers()
+    all_results: List[Dict[str, Any]] = []
+    seen_ports = set()
+
+    for s in servers:
+        tok = s.get("csrf_token")
+        for port in s.get("ports", []):
+            if port not in seen_ports:
+                seen_ports.add(port)
+                res = probe_port(
+                    port,
+                    csrf_token=tok,
+                    agentapi_bin=agentapi_bin,
+                    timeout_seconds=probe_timeout_seconds
+                )
+                all_results.append(res)
 
     # Sort results so working servers appear first, followed by port number
-    results.sort(key=lambda x: (not x.get("is_working", False), x.get("port", 0)))
-    return results
+    all_results.sort(key=lambda x: (not x.get("is_working", False), x.get("port", 0)))
+    return all_results
 
 
 def parse_db_key(key: str) -> Optional[Tuple[str, int, str]]:
@@ -359,6 +705,7 @@ def send_message(
     title: Optional[str] = None,
     ls_address: Optional[str] = None,
     csrf_token: Optional[str] = None,
+    repo_root: Optional[str] = None,
     agentapi_bin: str = "agentapi",
     timeout_seconds: float = 30.0
 ) -> Dict[str, Any]:
@@ -376,6 +723,14 @@ def send_message(
             "stderr": f"Error: '{agentapi_bin}' executable not found in PATH.",
             "exit_code": 127
         }
+
+    # Resolve credentials if not provided explicitly
+    if not ls_address or not csrf_token:
+        resolved = resolve_credentials(repo_root)
+        if not ls_address:
+            ls_address = resolved.get("address")
+        if not csrf_token:
+            csrf_token = resolved.get("token")
 
     cmd = [agentapi_bin, "send-message"]
     if title:
@@ -451,3 +806,5 @@ def wrap_relay(prompt: str, role: str = "Engineer") -> str:
         f"{clean_prompt}\n"
         f"=== END SUBAGENT PROMPT ==="
     )
+
+

@@ -6,10 +6,17 @@ This guide documents the architecture, lifecycle, and operational runbook for de
 
 ## ⚠️ Core Invariants & Security Boundaries
 
-1. **Port & Token Lifecycle**: Listening ports (`ANTIGRAVITY_LS_ADDRESS`) and session tokens (`ANTIGRAVITY_CSRF_TOKEN`) are generated dynamically and **rotate on every IDE restart**.
-2. **Token Secrecy**: Never print, log, or commit the raw CSRF token. The assistant and tools redact all tokens automatically.
-3. **The `new-conversation` External Limitation**: Direct CLI execution of `agentapi new-conversation` fails from external shells (`projectsStore is nil`). Subagent delegation must proceed via the **relay envelope pattern** to an active conversation.
-4. **Shared Working Tree**: Subagents share your repository working tree without sandbox isolation. Always branch before spawning, run one subagent at a time, and remain read-only while a subagent runs.
+1. **One Language Server Per Workspace**: There is **one language server process per active IDE workspace window**, each listening on its own set of TCP ports with its own independent CSRF token.
+2. **Auto-Discovery & Workspace Matching**: The assistant automatically scans running language server processes (`lsof` and `ps eww`), extracts the `--csrf_token` and workspace tag (`file_Users_...`), and matches the target workspace directory.
+3. **Strict Credential Precedence**:
+   1. `env`: Explicit environment variables (`ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`)
+   2. `manual`: Persisted manual overrides in `~/.claude_coding_agent/jetski_config.json` (mode `0600`)
+   3. `auto`: Auto-discovered language server matching the active repository root
+   4. `auto` (fallback): Any working language server (with a prominent `workspace_match: False` warning)
+   5. `none`: When no working language server is reachable or auto-discovery is disabled
+4. **Token Secrecy**: Raw CSRF tokens must **never** be logged, returned to the web frontend, or exposed in error messages. All tools and API endpoints redact tokens automatically.
+5. **The `new-conversation` External Limitation**: Direct CLI execution of `agentapi new-conversation` fails from external shells (`projectsStore is nil`). Subagent delegation must proceed via the **relay envelope pattern** to an active conversation.
+6. **Shared Working Tree**: Subagents share your repository working tree without sandbox isolation. Always branch before spawning, run one subagent at a time, and remain read-only while a subagent runs.
 
 ---
 
@@ -17,14 +24,14 @@ This guide documents the architecture, lifecycle, and operational runbook for de
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│ Phase 1: Port Discovery (lsof + probe)                                 │
-│ ➔ Discover listening TCP ports & classify gRPC server                  │
+│ Phase 1: Auto-Discovery & Port Classification (lsof + ps + probe)       │
+│ ➔ Group listening ports by PID, extract CSRF token and workspace tag   │
 └───────────────────────────────────┬────────────────────────────────────┘
                                     │
                                     ▼
 ┌────────────────────────────────────────────────────────────────────────┐
-│ Phase 2: Session Token Capture (env | grep csrf)                       │
-│ ➔ Minted per IDE session in memory, not stored on disk                 │
+│ Phase 2: Workspace Matching & Credential Resolution                    │
+│ ➔ Resolve with strict precedence: env > manual > auto (match) > none   │
 └───────────────────────────────────┬────────────────────────────────────┘
                                     │
                                     ▼
@@ -66,38 +73,37 @@ This guide documents the architecture, lifecycle, and operational runbook for de
 
 ---
 
-### Phase 1: Find the Listening Port (`ANTIGRAVITY_LS_ADDRESS`)
+### Phase 1: Auto-Discovery & Port Classification
 
-Jetski launches multiple language server processes across distinct local TCP ports. To identify candidate ports:
+Jetski launches a dedicated language server process for each open workspace. Each language server listens on multiple internal ports:
+- HTTP/TLS web inspector and preface ports (returns `error reading server preface: EOF` to gRPC probes)
+- Authenticated gRPC language server endpoint (returns `trajectory not found: <id>` or `project_id is required` when probed with `agentapi get-conversation-metadata probe123`)
 
-```bash
-lsof -nP -iTCP -sTCP:LISTEN | grep -iE "language_|jetski|antigrav|Electron"
-```
-
-Because several internal services listen concurrently, candidate addresses are probed with `agentapi` to classify their role:
+The auto-discovery engine:
+1. Runs `lsof -nP -iTCP -sTCP:LISTEN` to locate all `language_` listening PIDs and ports.
+2. Runs `ps eww <pid>` to parse `--csrf_token` (specifically ignoring `--extension_server_csrf_token`) and `--workspace_id` (e.g. `file_Users_emailandy_Documents_Code_Claude_20Coding_20Agent`).
+3. Probes candidate ports with `agentapi get-conversation-metadata probe123` to identify the authenticated gRPC endpoint.
 
 #### Error Signature & Classification Reference
 
 | Probe Output / Error String | Classification | Root Cause & Action |
 | :--- | :--- | :--- |
-| `connection error: desc = "error reading server preface: EOF"` | `not_grpc` | HTTP/TLS inspector or UI port. Not the language server endpoint. |
+| `connection error: desc = "error reading server preface: EOF"` | `not_grpc` | HTTP/TLS inspector or UI port. Not the gRPC language server endpoint. |
 | `rpc error: code = Unauthenticated desc = invalid CSRF token` | `invalid_token` | Valid gRPC port, but belongs to another session or token does not match. |
-| `rpc error: code = Unknown desc = project_id is required when providing project_env_config` or `projectsStore is nil...` | `working` | **CORRECT SERVER**. Authentication passed and gRPC interface is responding. |
+| `trajectory not found: probe123` or `project_id is required...` | `working` | **AUTHENTICATED SERVER**. Authentication passed and gRPC interface is responding. |
 | `connection error: desc = "transport: Error while dialing: dial tcp ...: connect: connection refused"` | `unreachable` | Process terminated or port closed. |
-
-The `jetski_doctor` tool runs this discovery and classification automatically.
 
 ---
 
-### Phase 2: Obtain the Session CSRF Token (`ANTIGRAVITY_CSRF_TOKEN`)
+### Phase 2: Workspace Matching & Precedence Resolution
 
-- **How it is minted**: Generated in-memory when the Jetski IDE initializes.
-- **Where it lives**: Exists only in the environment of processes spawned by the IDE. It is **never written to disk** and cannot be extracted from the stripped `agentapi` binary.
-- **How to read it**: Open a terminal window inside the Jetski IDE and inspect environment variables:
-  ```bash
-  env | grep -i csrf
-  ```
-- **Redaction Invariant**: All tools (`jetski_doctor`, `jetski_conversations`, `jetski_spawn`) redact this token to prevent accidental disclosure.
+When executing tools or sending messages, credentials are automatically resolved using `resolve_credentials(repo_root)`:
+
+1. **Environment Variables**: `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` if present.
+2. **Manual Configuration**: `~/.claude_coding_agent/jetski_config.json` with mode `0600`.
+3. **Auto-Discovery (Matched Workspace)**: Discovered language server whose workspace tag matches the active repo directory (e.g. `file_Users_emailandy_Documents_Code_Claude_20Coding_20Agent`).
+4. **Auto-Discovery (Fallback)**: Any reachable language server, flagged with `workspace_match: False`.
+5. **None**: When no working language server is available.
 
 ---
 
@@ -107,18 +113,18 @@ The `jetski_doctor` tool runs this discovery and classification automatically.
 
 - ❌ **Fails**:
   ```bash
-  export ANTIGRAVITY_LS_ADDRESS=localhost:65084
+  export ANTIGRAVITY_LS_ADDRESS=localhost:65127
   export ANTIGRAVITY_CSRF_TOKEN=...
   agentapi send-message <id> "hello"
   ```
 - ✅ **Works**: Passing variables explicitly inline:
   ```bash
-  env ANTIGRAVITY_LS_ADDRESS=localhost:65084 ANTIGRAVITY_CSRF_TOKEN=... agentapi send-message <id> "hello"
+  env ANTIGRAVITY_LS_ADDRESS=localhost:65127 ANTIGRAVITY_CSRF_TOKEN=... agentapi send-message <id> "hello"
   ```
 - In Python, always pass an explicit `env` mapping into `subprocess.run`:
   ```python
   env = os.environ.copy()
-  env["ANTIGRAVITY_LS_ADDRESS"] = "localhost:65084"
+  env["ANTIGRAVITY_LS_ADDRESS"] = "localhost:65127"
   env["ANTIGRAVITY_CSRF_TOKEN"] = "<token>"
   subprocess.run(["agentapi", "send-message", conv_id, text], env=env)
   ```
@@ -133,7 +139,7 @@ projectsStore is nil, but projectEnvConfig was provided
 ```
 
 #### Why Direct Spawning Fails
-The `projectsStore` object only exists inside processes spawned directly by the IDE host process. This is an intentional security boundary. Attempts to bypass this via alternative flags, setting `ANTIGRAVITY_PROJECT_ID`, `env -i`, or modifying the working directory fail identically.
+The `projectsStore` object only exists inside processes spawned directly by the IDE host process. This is an intentional security boundary.
 
 #### The Verified Solution: Relay Delegation
 Instead of spawning directly from the outside, the assistant sends a message via `send-message` to an **already-live conversation tab in the IDE**. That live conversation possesses the active `projectsStore` and spawns the subagent on your behalf.
@@ -156,11 +162,11 @@ Keys in `ItemTable` are formatted as:
 ```
 antigravity.notification.agent-finished-<uuid>-<epoch_ms>
 ```
-Because standard UUIDs contain four hyphens (e.g. `c3379bef-12c9-4569-a86e-730451a8ac52`), splitting on `-` blindly will mangle the UUID.
+Because standard UUIDs contain multiple hyphens (e.g. `c3379bef-12c9-4569-a86e-730451a8ac52`), splitting on `-` blindly will mangle the UUID.
 
 **Correct parsing rule**:
 1. Locate prefix `agent-finished-`.
-2. Strip the trailing 13-digit millisecond epoch timestamp (`rsplit("-", 1)` or regex `r"^(.+)-(\d{10,16})$"`).
+2. Strip the trailing 10–16 digit millisecond epoch timestamp (`re.match(r"^(.+)-(\d{10,16})$")`).
 3. The entire preceding substring is the true conversation UUID.
 4. Sort by timestamp descending; the conversation with the newest timestamp is the likely live one.
 
@@ -176,9 +182,6 @@ Please spawn a subagent (<role>, model=pro, profile=coder, inherit=true) with EX
 <prompt>
 === END SUBAGENT PROMPT ===
 ```
-
-> **Why "Do not summarize or alter it" is load-bearing:**
-> A relay agent that paraphrases prompt instructions frequently drops statistical bars, named traps, or scope caps. Verbatim forwarding preserves all engineering invariants.
 
 ---
 
@@ -202,6 +205,27 @@ Subagents share the repository filesystem without container sandboxing:
 2. **Branch Before Spawning**: Create a dedicated git branch (`git checkout -b feat/task-name`) before invoking `jetski_spawn`.
 3. **Stay Read-Only**: The parent assistant must not edit repository files while a delegated subagent is executing.
 4. **Verification Gate**: Enforce clean test suite runs before merging subagent work.
+
+---
+
+## 🌐 Web UI & REST API Endpoints
+
+The web interface includes a dedicated **Jetski Settings Drawer**:
+- **Connection Indicator**: Green (matched), Amber (mismatched/unauthenticated), Red (disconnected).
+- **Workspace Mismatch Banner**: Alerts when the active language server belongs to a different folder.
+- **Probed Ports Table**: Real-time listing of language server processes and candidate ports.
+- **Manual Overrides**: Configure custom server address, write-only CSRF token, and relay target saved to `~/.claude_coding_agent/jetski_config.json` with permissions `0600`.
+- **Live Connection Test**: Interactive probe verifying authentication against the active server.
+
+### REST Endpoints
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/jetski/status` | Current resolution state, source, PID, token status (redacted), and active repo |
+| `POST` | `/api/jetski/discover` | Triggers a fresh scan and port classification across all language servers |
+| `POST` | `/api/jetski/config` | Saves or clears manual overrides in `jetski_config.json` (mode 0600) |
+| `GET` | `/api/jetski/conversations` | Lists recent conversation UUIDs from `state.vscdb`, newest first |
+| `POST` | `/api/jetski/test` | Sends an authentication probe to verify connectivity to a target address |
 
 ---
 

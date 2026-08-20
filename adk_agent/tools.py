@@ -543,15 +543,30 @@ class ToolExecutor:
         and identify the working address. If IDE is not running, return remediation message.
         """
         try:
-            env_data = jetski.read_env()
-            candidate_ports = jetski.discover_ports()
+            env_data = jetski.read_env(str(self.root_path))
+            candidate_ports = jetski.discover_ports(repo_root=str(self.root_path))
 
             lines = ["# 🩺 Jetski Environment Diagnostic Report\n"]
 
-            # 1. Environment Variables
-            lines.append("### Orchestration Environment Variables")
-            lines.append("| Variable | Status | Value |")
+            # 1. Environment & Resolution
+            lines.append("### Orchestration Resolution & Environment")
+            lines.append("| Variable / Parameter | Status | Value |")
             lines.append("| :--- | :--- | :--- |")
+
+            source_icon = {
+                "env": "⚡ (Environment Variable)",
+                "manual": "🛠️ (Manual Override)",
+                "auto": "🤖 (Auto-Discovery)",
+                "none": "❌ (None)"
+            }.get(env_data.get("source"), "⚪")
+            lines.append(f"| Credential Source | `{env_data.get('source')}` | {source_icon} |")
+
+            if env_data.get("pid"):
+                lines.append(f"| Language Server PID | ℹ️ | `{env_data.get('pid')}` |")
+
+            ws_match_text = "✅ Matched current repository" if env_data.get("workspace_match") else "⚠️ Mismatched workspace"
+            ws_tag = env_data.get("workspace") or "(none)"
+            lines.append(f"| Workspace Tag | {ws_match_text} | `{ws_tag}` |")
 
             ls_addr = env_data.get("ANTIGRAVITY_LS_ADDRESS") or "(not set)"
             lines.append(f"| `ANTIGRAVITY_LS_ADDRESS` | {'✅ Set' if env_data.get('is_ls_address_set') else '⚠️ Not Set'} | `{ls_addr}` |")
@@ -655,7 +670,8 @@ class ToolExecutor:
             res = jetski.send_message(
                 conv_id=target_id,
                 content=wrapped_prompt,
-                title=notification_title
+                title=notification_title,
+                repo_root=str(self.root_path)
             )
 
             if not res.get("success"):
@@ -787,7 +803,12 @@ class ToolExecutor:
         title: Optional[str] = None
     ) -> str:
         """Send a message/instruction to another Jetski agent or conversation."""
-        res = jetski.send_message(conv_id=recipient_id, content=content, title=title)
+        res = jetski.send_message(
+            conv_id=recipient_id,
+            content=content,
+            title=title,
+            repo_root=str(self.root_path)
+        )
         if res.get("success"):
             return f"Successfully sent message to Jetski conversation {recipient_id}:\n{res.get('stdout') or 'Message delivered.'}"
         else:
@@ -808,6 +829,14 @@ class ToolExecutor:
 
     def _tool_jetski_get_metadata(self, conversation_id: str) -> str:
         """Fetch metadata for a Jetski agent conversation."""
+        creds = jetski.resolve_credentials(str(self.root_path))
+        env = os.environ.copy()
+        if creds.get("address"):
+            env["ANTIGRAVITY_LS_ADDRESS"] = creds["address"]
+        if creds.get("token"):
+            env["ANTIGRAVITY_CSRF_TOKEN"] = creds["token"]
+
+        active_token = env.get("ANTIGRAVITY_CSRF_TOKEN")
         cmd = ["agentapi", "get-conversation-metadata", conversation_id]
         try:
             res = subprocess.run(
@@ -815,6 +844,7 @@ class ToolExecutor:
                 capture_output=True,
                 text=True,
                 timeout=20,
+                env=env,
                 check=False
             )
             out_lines = [
@@ -823,10 +853,16 @@ class ToolExecutor:
             ]
             clean_out = "\n".join(out_lines).strip()
             if res.returncode != 0:
-                return f"Error retrieving metadata for {conversation_id} (exit {res.returncode}):\n{clean_out}"
-            return clean_out or f"No metadata returned for {conversation_id}"
+                err_lines = [
+                    line for line in res.stderr.splitlines()
+                    if not line.startswith("ERROR: logging") and not line.startswith("WARNING")
+                ]
+                clean_err = "\n".join(err_lines).strip() or clean_out
+                return f"Error retrieving metadata for {conversation_id} (exit {res.returncode}):\n{jetski.redact_token(clean_err, active_token)}"
+            return jetski.redact_token(clean_out or f"No metadata returned for {conversation_id}", active_token)
         except Exception as e:
             return f"Error retrieving Jetski metadata: {str(e)}"
+
 
     def _tool_jetski_open_file_or_diff(
         self,

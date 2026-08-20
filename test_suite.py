@@ -276,11 +276,230 @@ def test_prompt_templates_and_relay():
     print("✓ Strict relay envelope verified")
 
 
+def test_jetski_ps_parsing_dual_token():
+    """Verify extract_csrf_token correctly extracts only --csrf_token and ignores --extension_server_csrf_token."""
+    import adk_agent.jetski as jetski
+
+    print("\nTesting ps eww parsing with dual-token fixture...")
+    sample_ps_1 = (
+        "/Users/user/.jetski/bin/language_server_macos_arm64 "
+        "--extension_server_csrf_token ext-secret-999 "
+        "--csrf_token correct-csrf-token-12345 "
+        "--workspace_id file_Users_user_project"
+    )
+    token_1 = jetski.extract_csrf_token(1234, ps_text=sample_ps_1)
+    assert token_1 == "correct-csrf-token-12345", f"Expected correct-csrf-token-12345, got {token_1}"
+
+    # Reversed order
+    sample_ps_2 = (
+        "/bin/language_server "
+        "--csrf_token=correct-csrf-token-67890 "
+        "--extension_server_csrf_token=ext-token-wrong "
+        "--workspace_id=file_Users_user_another"
+    )
+    token_2 = jetski.extract_csrf_token(5678, ps_text=sample_ps_2)
+    assert token_2 == "correct-csrf-token-67890", f"Expected correct-csrf-token-67890, got {token_2}"
+
+    # Extract workspace tag
+    tag_1 = jetski.extract_workspace_tag(1234, ps_text=sample_ps_1)
+    assert tag_1 == "file_Users_user_project"
+
+    tag_2 = jetski.extract_workspace_tag(5678, ps_text=sample_ps_2)
+    assert tag_2 == "file_Users_user_another"
+    print("✓ Dual-token and workspace tag extraction verified")
+
+
+def test_jetski_workspace_tag_matching():
+    """Verify workspace normalization with spaces (_20) and matching logic."""
+    import adk_agent.jetski as jetski
+
+    print("\nTesting workspace tag matching with space encoding (_20)...")
+    repo_path = "/Users/emailandy/Documents/Code/Claude Coding Agent"
+    normalized = jetski.normalize_workspace_tag(repo_path)
+    assert "file_Users_emailandy_Documents_Code_Claude_20Coding_20Agent" in normalized
+
+    # Match test
+    matching_tag = "file_Users_emailandy_Documents_Code_Claude_20Coding_20Agent"
+    assert jetski.matches_workspace(matching_tag, repo_path) is True
+
+    # Mismatch test
+    mismatching_tag = "file_Users_emailandy_Documents_Code_DraftAI"
+    assert jetski.matches_workspace(mismatching_tag, repo_path) is False
+    assert jetski.matches_workspace(mismatching_tag, "/Users/emailandy/Documents/Code/DraftAI") is True
+
+    # None and empty handling
+    assert jetski.matches_workspace(None, repo_path) is False
+    assert jetski.matches_workspace("", repo_path) is False
+    print("✓ Workspace normalization and space matching verified")
+
+
+def test_jetski_config_persistence_and_file_mode():
+    """Verify manual configuration storage with mode 0600."""
+    import os
+    import stat
+    import tempfile
+    from pathlib import Path
+    import adk_agent.jetski as jetski
+
+    print("\nTesting manual config persistence with mode 0600...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg_file = Path(tmpdir) / "jetski_config.json"
+
+        test_data = {
+            "address": "localhost:65127",
+            "token": "secret-manual-token",
+            "conversation_id": "test-uuid-123",
+            "auto_discover": True
+        }
+
+        saved = jetski.save_config(test_data, config_path=cfg_file)
+        assert saved is True
+        assert cfg_file.exists()
+
+        # Check permissions: 0600 (owner read/write only)
+        file_stat = os.stat(str(cfg_file))
+        permissions = stat.S_IMODE(file_stat.st_mode)
+        assert permissions == 0o600, f"Expected file mode 0600, got {oct(permissions)}"
+
+        loaded = jetski.load_config(config_path=cfg_file)
+        assert loaded.get("address") == "localhost:65127"
+        assert loaded.get("token") == "secret-manual-token"
+        assert loaded.get("conversation_id") == "test-uuid-123"
+        assert loaded.get("auto_discover") is True
+        print("✓ Config file persistence and mode 0600 verified")
+
+
+def test_jetski_resolution_precedence():
+    """Verify strict precedence: env > manual > auto > none."""
+    import os
+    import tempfile
+    from pathlib import Path
+    import adk_agent.jetski as jetski
+
+    print("\nTesting credential resolution precedence...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg_file = Path(tmpdir) / "jetski_config.json"
+
+        # 1. Test ENV precedence over manual config
+        orig_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+        orig_tok = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+
+        try:
+            os.environ["ANTIGRAVITY_LS_ADDRESS"] = "localhost:9999"
+            os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "env-token"
+
+            jetski.save_config({"address": "localhost:8888", "token": "manual-token"}, config_path=cfg_file)
+
+            res = jetski.resolve_credentials("/tmp")
+            assert res["source"] == "env"
+            assert res["address"] == "localhost:9999"
+
+            # 2. Test Manual precedence when env vars removed
+            del os.environ["ANTIGRAVITY_LS_ADDRESS"]
+            del os.environ["ANTIGRAVITY_CSRF_TOKEN"]
+
+            # Save manual config to default location or check load_config override
+            old_load = jetski.load_config
+            jetski.load_config = lambda config_path=None: {"address": "localhost:8888", "token": "manual-token", "auto_discover": True}
+
+            try:
+                res_man = jetski.resolve_credentials("/tmp")
+                assert res_man["source"] == "manual"
+                assert res_man["address"] == "localhost:8888"
+
+                # 3. Test Auto-Discovery disabled with no manual address
+                jetski.load_config = lambda config_path=None: {"address": None, "token": None, "auto_discover": False}
+                res_none = jetski.resolve_credentials("/tmp")
+                assert res_none["source"] == "none"
+                assert res_none["address"] is None
+            finally:
+                jetski.load_config = old_load
+
+        finally:
+            if orig_addr:
+                os.environ["ANTIGRAVITY_LS_ADDRESS"] = orig_addr
+            else:
+                os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+            if orig_tok:
+                os.environ["ANTIGRAVITY_CSRF_TOKEN"] = orig_tok
+            else:
+                os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+
+        print("✓ Precedence order (env > manual > auto > none) verified")
+
+
+def test_jetski_server_api_routes():
+    """Verify all 5 Jetski FastAPI endpoints with TestClient."""
+    from fastapi.testclient import TestClient
+    from adk_agent.server import create_app
+
+    print("\nTesting Jetski FastAPI endpoints...")
+    app = create_app()
+    client = TestClient(app)
+
+    # 1. GET /api/jetski/status
+    res = client.get("/api/jetski/status")
+    assert res.status_code == 200
+    data = res.json()
+    assert data.get("success") is True
+    assert "resolved" in data
+    assert "config" in data
+    assert "token" not in data.get("resolved", {})
+    assert "token" not in data.get("config", {})  # Raw token key never in config response
+    assert "is_token_set" in data.get("resolved", {})
+    assert "has_token" in data.get("config", {})
+
+
+    # 2. POST /api/jetski/discover
+    res = client.post("/api/jetski/discover")
+    assert res.status_code == 200
+    data = res.json()
+    assert data.get("success") is True
+    assert "servers" in data
+    assert "probed_ports" in data
+
+    # 3. POST /api/jetski/config
+    res = client.post("/api/jetski/config", json={
+        "address": "localhost:65127",
+        "token": "test-override-token",
+        "conversation_id": "test-uuid-conv",
+        "auto_discover": True
+    })
+    assert res.status_code == 200
+    data = res.json()
+    assert data.get("success") is True
+    assert data.get("config", {}).get("address") == "localhost:65127"
+    assert data.get("config", {}).get("has_token") is True
+    assert "test-override-token" not in str(data)  # token is redacted/omitted
+
+    # 4. GET /api/jetski/conversations
+    res = client.get("/api/jetski/conversations?limit=5")
+    assert res.status_code == 200
+    data = res.json()
+    assert data.get("success") is True
+    assert "conversations" in data
+
+    # 5. POST /api/jetski/test
+    res = client.post("/api/jetski/test", json={"address": "localhost:65127"})
+    assert res.status_code == 200
+    data = res.json()
+    assert "status" in data
+    assert "verdict" in data
+
+    print("✓ All 5 Jetski FastAPI endpoints verified with strict token redaction")
+
+
 if __name__ == "__main__":
     test_scanner_and_tools()
     test_jetski_key_parsing_and_database()
     test_jetski_token_redaction()
     test_jetski_graceful_degradation()
     test_prompt_templates_and_relay()
+    test_jetski_ps_parsing_dual_token()
+    test_jetski_workspace_tag_matching()
+    test_jetski_config_persistence_and_file_mode()
+    test_jetski_resolution_precedence()
+    test_jetski_server_api_routes()
     print("\n🎉 ALL TESTS PASSED CLEANLY!")
+
 
